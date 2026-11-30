@@ -1832,15 +1832,23 @@ def main() -> int:
         payload = parse_json(_read_bounded(sys.stdin.buffer, MAX_NATIVE_SCRIPT_INPUT_BYTES),
                              maximum=MAX_NATIVE_SCRIPT_INPUT_BYTES)
         required = {"_kent", "cleanup_result"}
-        if not isinstance(payload, dict) or set(payload) not in (
-            required, required | {"commentary"},
-        ):
+        if (not isinstance(payload, dict) or not required <= payload.keys()
+                or payload.keys() - required - {"commentary", "trace_id"}):
             raise CleanupError("native final Script input is incomplete")
         if "commentary" in payload and (
             not isinstance(payload["commentary"], str)
             or len(payload["commentary"].encode("utf-8")) > 65_536
         ):
             raise CleanupError("native final Script commentary is invalid")
+        context = payload["_kent"]
+        # A trace annotation is not a graph parameter or native Script identity.
+        for envelope in (payload, context):
+            if isinstance(envelope, dict) and "trace_id" in envelope:
+                trace_id = envelope["trace_id"]
+                if not isinstance(trace_id, str) or not 0 < len(trace_id.encode("utf-8")) <= 256:
+                    raise CleanupError("native final Script trace annotation is invalid")
+        if isinstance(context, dict) and "trace_id" in context:
+            context = {key: value for key, value in context.items() if key != "trace_id"}
         backend = _native_backend()
         handoff = payload["cleanup_result"]
         if not isinstance(handoff, str) or len(handoff.encode("utf-8")) > MAX_HANDOFF_BYTES:
@@ -1848,7 +1856,7 @@ def main() -> int:
         parsed_handoff = validate_handoff(parse_json(
             handoff.encode("utf-8"), maximum=MAX_HANDOFF_BYTES,
         ))
-        inventory = backend.load_handoff(parsed_handoff, payload["_kent"])
+        inventory = backend.load_handoff(parsed_handoff, context)
         result = execute_inventory(inventory, backend)
         sys.stdout.buffer.write(output_transition(result))
         return 0

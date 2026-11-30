@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest import mock
-from workflowkit import cleanup
+from workflowkit import cleanup, delivery
 
 from workflowkit.cleanup import (
     CleanupError,
@@ -1014,6 +1014,62 @@ class NativeScriptEnvelopeTests(unittest.TestCase):
                 self.assertEqual(self.invoke(json.dumps(payload).encode(), factory), 0)
                 backend.load_handoff.assert_called_once_with({}, payload["_kent"])
 
+    def test_native_final_cleanup_projects_trace_metadata_before_identity_observation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        entry = str(root / "scripts/cleanup-merged-task")
+        node = "99999999-9999-4999-8999-999999999999"
+        context = {"task_id": TASK, "node_id": node, "transition_branch_key": "owned"}
+        detail = {
+            "summary": {"id": TASK, "short_id": "KIT-1", "project_id": PROJECT, "workflow_id": WORKFLOW},
+            "source_workspace": {"root_path": str(root), "is_primary": True, "workspace_id": "workspace-1"},
+            "current_scripts": [{
+                "current_node": {"node_id": node, "transition_branch_key": "owned"},
+                "path": entry,
+            }],
+        }
+        graph = {"workflow_id": WORKFLOW, "graph": {"nodes": [
+            {"id": node, "kind": "script", "script_path": entry},
+        ]}}
+
+        def read(workspace, args, *, structured=True):
+            self.assertEqual(workspace, root)
+            if args == ["project", str(root)] and not structured:
+                return PROJECT
+            if args == ["task", "show", args[2], "--project", PROJECT, "--json"]:
+                return detail
+            if args == ["workflow", "graph", "inspect", WORKFLOW, "--json"]:
+                return graph
+            self.fail(f"unexpected call: {args}")
+
+        for envelope, expected in (
+            ({"_kent": context}, 0),
+            ({"_kent": context, "trace_id": "outer"}, 0),
+            ({"_kent": {**context, "trace_id": "inner"}}, 0),
+            ({"_kent": {**context, "trace_id": "inner"}, "trace_id": "outer"}, 0),
+            ({"_kent": {**context, "task_id": OTHER_TASK, "trace_id": "inner"}, "trace_id": "outer"}, 2),
+            ({"_kent": {**context, "node_id": "wrong", "trace_id": "inner"}}, 2),
+            ({"_kent": {**context, "transition_branch_key": "wrong", "trace_id": "inner"}}, 2),
+            ({"_kent": {"node_id": node, "trace_id": "inner"}}, 2),
+            ({"_kent": {**context, "session_id": ROOT_SESSION, "trace_id": "inner"}}, 2),
+            ({"_kent": {**context, "trace_id": None}}, 2),
+            ({"_kent": context, "trace_id": None}, 2),
+        ):
+            with self.subTest(envelope=envelope):
+                identities = []
+
+                def load(_, native_context):
+                    identities.append(delivery.observe_script_identity(
+                        root, None, native_context, native_read=read,
+                    ))
+                    return {}
+
+                factory = mock.Mock(return_value=mock.Mock(load_handoff=load))
+                payload = {**envelope, "cleanup_result": "{}"}
+                self.assertEqual(self.invoke(json.dumps(payload).encode(), factory), expected)
+                self.assertEqual(len(identities), int(expected == 0))
+                if identities:
+                    self.assertEqual({key: identities[0][key] for key in context}, context)
+
     def test_invalid_native_envelopes_fail_before_backend(self):
         valid = {"_kent": {}, "cleanup_result": "{}"}
         payloads = [
@@ -1024,6 +1080,8 @@ class NativeScriptEnvelopeTests(unittest.TestCase):
         raw_cases += [
             b'{"_kent":{},"cleanup_result":"{}","commentary":"","commentary":""}',
             b'{"_kent":{},"_kent":{},"cleanup_result":"{}"}',
+            b'{"_kent":{"trace_id":"a","trace_id":"b"},"cleanup_result":"{}"}',
+            b'{"_kent":{},"cleanup_result":"{}","trace_id":"a","trace_id":"b"}',
             b'{"_kent":',
             b" " * (1_048_576 + 1),
         ]
