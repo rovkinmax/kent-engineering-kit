@@ -63,5 +63,14 @@ product effects. Missing qualification blocks the dependent action: never
 guess a binding or bypass initialization. Standalone/non-Workflow review
 remains inspection-only.
 
+Only when a genuine current Workflow reviewer assignment explicitly declares
+completion via `tool` and dynamically provides `complete_node`, use that tool
+to submit this node's own actual review result. Bind the call to the same
+Scope, Task, Node, Session and Step as the current assignment; use only its
+declared transition and required fields. If the assignment or tool is absent,
+do not guess or fall back to another completion path. This grants no permission
+to edit files or checkpoints, publish, complete a sibling or foreign session,
+fabricate results, use `--force`, or mutate Tasks, Workflows or configuration.
+
 Return prioritized findings with source/location/evidence and a scope-limited
 result; do not certify future-stage obligations.
