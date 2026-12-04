@@ -106,7 +106,8 @@ or children invalidate prior release; never force-stop another owner.
   do not absorb it into product work.
 - Reconcile effects before retry. Another attempt needs changed prerequisites
   or a hypothesis changing action/expected observation within existing limits.
-  Unknown effects block replay; new helpers/IDs/context do not reset budgets.
+  An unknown effect blocks replay until reconciled, not authorized checks
+  that cannot repeat the effect. New helpers, IDs or context do not reset budgets.
 - Runtime diagnosis requires genuine identity, compatible procedures, exclusive
   resource ownership and cleanup. Never borrow identity, overwrite a lease,
   infer availability from TTL or race a checkpoint owner. A convenience wrapper
@@ -122,6 +123,8 @@ Ask only for a genuinely missing decision/external action, with concise options
 and recommendation. Recover accessible authority and agent bookkeeping; do not
 make the user carry messages, perform authorized engineering or repeat consent.
 Keep independent work moving when one action is blocked.
+Apply explicit user corrections only to the decisions they change.
+A blocker alone is not a reason to ask whether to abandon the goal.
 
 Before a blocking Question, pass already-resolved answers and independently
 executable next actions to existing owners when possible; do not delay a genuine
