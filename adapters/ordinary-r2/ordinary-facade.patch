@@ -1,14 +1,66 @@
 --- workflow-project-memory
 +++ workflow-project-memory
-@@ -15,6 +15,7 @@
+@@ -10,13 +10,17 @@
+ import re
++import selectors
+ import shutil
+ import stat
+ import subprocess
+ import sys
  import tempfile
++import time
  import tomllib
  import hashlib
 +import types
  
  sys.dont_write_bytecode = True
  
-@@ -369,24 +370,37 @@
+ MAX_NATIVE_OUTPUT = 1024 * 1024
++NATIVE_READ_TIMEOUT = 30
+ MAX_NATIVE_TASKS = 256
+@@ -325,12 +329,34 @@
+ def native_read(arguments, workspace):
+     executable = shutil.which("kent")
+     if executable is None:
+         raise ValueError("Kent executable unavailable")
+-    with tempfile.TemporaryFile() as output:
+-        subprocess.run([executable, *arguments], cwd=workspace, stdout=output,
+-                       stderr=subprocess.DEVNULL, timeout=30, check=True)
+-        output.seek(0)
+-        raw = output.read(1024 * 1024 + 1)
+-    if len(raw) > 1024 * 1024:
+-        raise ValueError("native readback exceeds limit")
++    argv = [executable, *arguments]
++    deadline = time.monotonic() + NATIVE_READ_TIMEOUT
++    raw = bytearray()
++    with subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE,
++                          stderr=subprocess.DEVNULL) as child:
++        try:
++            with selectors.DefaultSelector() as ready:
++                ready.register(child.stdout, selectors.EVENT_READ)
++                while True:
++                    remaining = deadline - time.monotonic()
++                    if remaining <= 0 or not ready.select(remaining):
++                        raise subprocess.TimeoutExpired(argv, NATIVE_READ_TIMEOUT)
++                    block = os.read(child.stdout.fileno(), min(65536, MAX_NATIVE_OUTPUT + 1 - len(raw)))
++                    if not block:
++                        break
++                    raw.extend(block)
++                    if len(raw) > MAX_NATIVE_OUTPUT:
++                        raise ValueError("native readback exceeds limit")
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                raise subprocess.TimeoutExpired(argv, NATIVE_READ_TIMEOUT)
++            status = child.wait(timeout=remaining)
++            if status:
++                raise subprocess.CalledProcessError(status, argv)
++        finally:
++            if child.poll() is None:
++                child.kill()
++                child.wait()
++    raw = bytes(raw)
+     return raw
+@@ -369,24 +395,37 @@
              or ".." in Path(value).parts or str(Path(value)) != value):
          raise ValueError("invalid absolute installation binding")
      return Path(value)

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,63 @@ def built_facade():
     exec(compile(outputs["bin/kent-project-memory"], module.__file__, "exec"),
          module.__dict__)
     return module
+
+
+class NativeReadTests(unittest.TestCase):
+    def setUp(self):
+        self.facade = built_facade()
+
+    def read(self, code):
+        with patch.object(self.facade.shutil, "which", return_value=sys.executable), \
+                patch.object(tempfile, "TemporaryFile", side_effect=AssertionError("read wrote a tempfile")):
+            return self.facade.native_read(["-I", "-B", "-S", "-c", code], Path.cwd())
+
+    def test_inherited_input_and_exact_pipe_limit(self):
+        info = os.fstat(0)
+        identity = info.st_dev, info.st_ino, info.st_mode
+        head = b"\0\xc3\xa9\n"
+        code = (
+            "import os,stat,sys\n"
+            "assert stat.S_ISFIFO(os.fstat(1).st_mode)\n"
+            "info=os.fstat(0)\n"
+            f"assert (info.st_dev,info.st_ino,info.st_mode)=={identity!r}\n"
+            f"sys.stdout.buffer.write({head!r}+b'x'*{1024 * 1024 - len(head)})\n"
+        )
+        self.assertEqual(self.read(code), head + b"x" * (1024 * 1024 - len(head)))
+
+    def test_overflow_and_nonzero_are_never_success(self):
+        with self.assertRaisesRegex(ValueError, "native readback exceeds limit"):
+            self.read("import os\nwhile True: os.write(1,b'x'*65536)\n")
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.read("import sys; print('plausible-output'); sys.exit(7)")
+        self.assertEqual(failure.exception.returncode, 7)
+
+    def test_timeout_before_output_and_after_eof(self):
+        for source in ("import time; time.sleep(10)",
+                       "import os,time; os.write(1,b'plausible-output'); os.close(1); time.sleep(10)"):
+            with self.subTest(source=source), patch.object(self.facade, "NATIVE_READ_TIMEOUT", 0.3, create=True):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.read(source)
+
+    def test_failed_registration_reaps_child(self):
+        processes = []
+        popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            processes.append(child)
+            return child
+
+        class UnavailableSelector(selectors.DefaultSelector):
+            def register(self, *args, **kwargs):
+                raise OSError("fixture registration failure")
+
+        with patch.object(subprocess, "Popen", side_effect=spawn), \
+                patch.object(selectors, "DefaultSelector", UnavailableSelector):
+            with self.assertRaisesRegex(OSError, "fixture registration failure"):
+                self.read("import time; time.sleep(10)")
+        self.assertEqual(len(processes), 1)
+        self.assertLess(processes[0].returncode, 0)
 
 
 class ProfileSourceTests(unittest.TestCase):

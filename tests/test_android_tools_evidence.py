@@ -613,6 +613,32 @@ print(json.dumps({
         )
         return EVIDENCE["finish_run"](self.handle, result)
 
+    def clean_record(self, *, artifact: bool = False):
+        handle = EVIDENCE["begin_run"](
+            self.record_root, "device.key", "mobile-native",
+            {
+                "device_serial": "emulator-5554", "lease_id": "lease-clean",
+                "generation": 2, "custody": "task-clean-lease-v1",
+            },
+        )
+        artifacts = ()
+        if artifact:
+            content = png_1x1()
+            staged = handle.staging_directory / "clean-artifact.png"
+            staged.write_bytes(content)
+            staged.chmod(0o600)
+            artifacts = ({
+                "path": str(staged), "media_type": "image/png",
+                "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest(),
+                "width": 1, "height": 1,
+            },)
+        manifest_path = EVIDENCE["finish_run"](
+            handle,
+            NATIVE["NativeResult"]("completed", "unknown", artifacts=artifacts),
+            artifacts=artifacts,
+        )
+        return handle, hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
     def test_native_result_is_sanitized_and_artifacts_are_content_addressed(self) -> None:
         manifest_path = self.finish_native_result(effect="unknown")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1022,6 +1048,211 @@ print(json.dumps({
             counter.read_text(encoding="utf-8").splitlines(),
             ["resolve-task", "artifact-write", "resolve-task"],
         )
+
+    def test_clean_export_uses_marked_rooted_envelope_and_legacy_export_denies_it(self) -> None:
+        handle, manifest_sha = self.clean_record()
+        store, helper, binding, _, calls_path, env = self.workflow_fixture()
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ):
+            with self.assertRaises(EVIDENCE["BindingError"]):
+                EVIDENCE["export_run"](
+                    handle, binding, helper=helper, interface="workflow",
+                )
+            self.assertFalse(calls_path.exists())
+            EVIDENCE["release_run"](handle)
+            handle = EVIDENCE["open_run"](self.record_root, handle.invocation_id)
+            with self.assertRaises(EVIDENCE["BindingError"]):
+                EVIDENCE["export_run"](
+                    handle, binding, helper=helper, interface="workflow",
+                )
+            self.assertFalse(calls_path.exists())
+            first = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+        self.assertEqual(first.status, "exported")
+        self.assertEqual(first.manifest_sha256, manifest_sha)
+        self.assertEqual(len(first.attachment_sha256s), 1)
+        attachment_sha = first.attachment_sha256s[0]
+        envelope_raw = store.read_attachment("APP-A", attachment_sha)
+        envelope = json.loads(envelope_raw)
+        self.assertEqual(envelope["schema"], "android-tools-evidence-export-v1")
+        self.assertEqual(envelope["manifest_sha256"], manifest_sha)
+        self.assertEqual(envelope["manifest"]["context"]["custody"], "task-clean-lease-v1")
+        self.assertEqual(envelope["manifest"]["artifacts"], [])
+        self.assertNotIn("native_task_id", envelope["binding"])
+        self.assertEqual(
+            [item["operation"] for item in self.workflow_calls(calls_path)],
+            ["resolve-task", "artifact-write", "artifact-read"],
+        )
+        history_path = handle.run_directory / "export.jsonl"
+        history = [json.loads(line) for line in history_path.read_text().splitlines()]
+        self.assertEqual([item["status"] for item in history], ["pending", "exported"])
+        self.assertTrue(all(item["custody"] == "task-clean-lease-v1" for item in history))
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ):
+            retained = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+                attachment_sha256=attachment_sha,
+            )
+            calls_before_bad_digest = len(self.workflow_calls(calls_path))
+            with self.assertRaises(EVIDENCE["EvidenceError"]):
+                EVIDENCE["export_clean_run"](
+                    handle, binding, helper=helper, manifest_sha256=manifest_sha,
+                    attachment_sha256="f" * 64,
+                )
+        self.assertEqual(retained.status, "exported")
+        self.assertEqual(retained.attachment_sha256s, (attachment_sha,))
+        self.assertEqual(
+            [item["operation"] for item in self.workflow_calls(calls_path)][-2:],
+            ["resolve-task", "artifact-read"],
+        )
+        self.assertEqual(len(self.workflow_calls(calls_path)), calls_before_bad_digest)
+
+    def test_clean_export_requires_marker_and_artifact_free_manifest(self) -> None:
+        self.finish_native_result()
+        _, helper, binding, _, calls_path, env = self.workflow_fixture()
+        manifest_sha = hashlib.sha256(self.handle.manifest_path.read_bytes()).hexdigest()
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ), self.assertRaises(EVIDENCE["BindingError"]):
+            EVIDENCE["export_clean_run"](
+                self.handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+        clean_handle, clean_sha = self.clean_record(artifact=True)
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ), self.assertRaises(EVIDENCE["EvidenceError"]):
+            EVIDENCE["export_clean_run"](
+                clean_handle, binding, helper=helper, manifest_sha256=clean_sha,
+            )
+        self.assertFalse(calls_path.exists())
+
+    def test_clean_export_lost_write_reply_recovers_by_readback_without_rewrite(self) -> None:
+        handle, manifest_sha = self.clean_record()
+        _, helper, binding, _, calls_path, env = self.workflow_fixture(
+            fail_next_write_receipt=True,
+        )
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ):
+            first = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+            recovered = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+        self.assertEqual(first.status, "unknown")
+        self.assertEqual(recovered.status, "exported")
+        operations = [item["operation"] for item in self.workflow_calls(calls_path)]
+        self.assertEqual(operations.count("artifact-write"), 1)
+        self.assertEqual(operations.count("artifact-read"), 1)
+        self.assertEqual(
+            [item["status"] for item in (
+                json.loads(line) for line in
+                (handle.run_directory / "export.jsonl").read_text().splitlines()
+            )],
+            ["pending", "unknown", "exported"],
+        )
+
+    def test_clean_export_unknown_read_reply_never_retries_write(self) -> None:
+        handle, manifest_sha = self.clean_record()
+        _, helper, binding, _, calls_path, env = self.workflow_fixture(fail_next_read=True)
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ):
+            first = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+            recovered = EVIDENCE["export_clean_run"](
+                handle, binding, helper=helper, manifest_sha256=manifest_sha,
+            )
+        self.assertEqual(first.status, "unknown")
+        self.assertEqual(recovered.status, "exported")
+        operations = [item["operation"] for item in self.workflow_calls(calls_path)]
+        self.assertEqual(operations.count("artifact-write"), 1)
+        self.assertEqual(operations.count("artifact-read"), 2)
+
+    def test_clean_export_intent_crash_boundaries_are_fail_closed(self) -> None:
+        before_handle, before_sha = self.clean_record()
+        _, helper, binding, _, calls_path, env = self.workflow_fixture()
+        append_export = EVIDENCE_MODULE._append_export
+
+        def fail_before_intent(run, record):
+            if record["status"] == "pending":
+                raise RuntimeError("before durable intent")
+            append_export(run, record)
+
+        directory_sync_handle, directory_sync_sha = self.clean_record()
+        directory_stat = directory_sync_handle.run_directory.stat()
+        fsync = os.fsync
+        fault_hits = []
+
+        def fault_on_first_entry_sync(fd):
+            info = os.fstat(fd)
+            if not fault_hits and (info.st_dev, info.st_ino) == (directory_stat.st_dev, directory_stat.st_ino) and (
+                directory_sync_handle.run_directory / "export.jsonl"
+            ).exists():
+                fault_hits.append(True)
+                raise OSError("first clean intent directory sync failed")
+            return fsync(fd)
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ), patch.object(os, "fsync", side_effect=fault_on_first_entry_sync):
+            with self.assertRaisesRegex(OSError, "first clean intent directory sync failed"):
+                EVIDENCE["export_clean_run"](
+                    directory_sync_handle, binding, helper=helper, manifest_sha256=directory_sync_sha,
+                )
+        self.assertEqual(fault_hits, [True])
+        self.assertNotIn("artifact-write", [item["operation"] for item in self.workflow_calls(calls_path)])
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ), patch.object(EVIDENCE_MODULE, "_append_export", side_effect=fail_before_intent):
+            with self.assertRaisesRegex(RuntimeError, "before durable intent"):
+                EVIDENCE["export_clean_run"](
+                    before_handle, binding, helper=helper, manifest_sha256=before_sha,
+                )
+        self.assertNotIn(
+            "artifact-write",
+            [item["operation"] for item in self.workflow_calls(calls_path)],
+        )
+
+        after_handle, after_sha = self.clean_record()
+        original_calls = calls_path.read_text(encoding="utf-8").splitlines()
+
+        def persist_intent_then_interrupt(run, record):
+            append_export(run, record)
+            if record["status"] == "pending":
+                raise RuntimeError("after durable intent")
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ), patch.object(EVIDENCE_MODULE, "_append_export", side_effect=persist_intent_then_interrupt):
+            with self.assertRaisesRegex(RuntimeError, "after durable intent"):
+                EVIDENCE["export_clean_run"](
+                    after_handle, binding, helper=helper, manifest_sha256=after_sha,
+                )
+        self.assertNotIn(
+            "artifact-write",
+            [item["operation"] for item in self.workflow_calls(calls_path)],
+        )
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            Path, "home", return_value=self.root,
+        ):
+            retry = EVIDENCE["export_clean_run"](
+                after_handle, binding, helper=helper, manifest_sha256=after_sha,
+            )
+        self.assertEqual(retry.status, "unknown")
+        self.assertNotIn(
+            "artifact-write",
+            [item["operation"] for item in self.workflow_calls(calls_path)],
+        )
+        self.assertGreater(len(calls_path.read_text(encoding="utf-8").splitlines()),
+                           len(original_calls))
 
     def test_missing_binding_blocks_export_without_running_effect_or_helper(self) -> None:
         self.finish_native_result()

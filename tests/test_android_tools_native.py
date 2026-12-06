@@ -119,6 +119,79 @@ PNG_INVALID_CASES = {
 
 
 class SelectorTapTests(unittest.TestCase):
+    def test_clean_reaped_leader_is_observation_only(self):
+        class Reaped:
+            def poll(self):
+                return 0
+        with patch.object(NATIVE, "_group_state", return_value="present"), patch.object(
+            NATIVE, "_signal_group", side_effect=AssertionError("signaled reaped leader")
+        ):
+            self.assertFalse(NATIVE._settle_group(Reaped(), time.monotonic()+.005, live_only=True))
+
+    def test_clean_pipe_requires_complete_frame_and_stage_window(self):
+        marker = "ordinary-synthetic-field-text"
+        node = _ui_node_xml("android.widget.EditText", text=marker, resource_id="id/email",
+                            extra_attribute='showing-hint="false"').replace("com.example", "com.osome.stage")
+        xml = _ui_xml(node).encode()
+        end = b"UI hierchary dumped to: /proc/self/fd/1\n"
+        for raw, error, field_state in (
+            (xml + end, None, "prefilled"), (xml.replace(b'showing-hint="false"', b"") + end, None, "unknown"),
+            (xml, "drain_unknown", None), (end, "drain_unknown", None),
+            (xml + xml + end, "drain_unknown", None), (xml + end + b"noise", "drain_unknown", None),
+            (_ui_xml(node + node).encode() + end, "drain_unknown", None),
+            (xml.replace(b"com.osome.stage", b"other") + end, "assertion_failed", None),
+        ):
+            with self.subTest(error=error, field_state=field_state), patch.object(
+                NATIVE, "_run_process", return_value=NATIVE._ProcessOutput(raw, 0)
+            ):
+                result = NATIVE.execute_clean_native("mobile-native", "device.assert-visible",
+                    {"device_serial": "emulator-5554", "resource_id": "id/email"}, adb=Path("/fake/adb"),
+                    before_effect=lambda: None, device_environment={}, clean_transport=tuple)
+                self.assertEqual(result.error, error)
+                self.assertNotIn(marker, repr(result))
+                self.assertNotIn("id/email", repr(result))
+                if error is None:
+                    self.assertEqual(result.data, {"visible": True, "match_count": 1,
+                                                   "focused": False, "field_state": field_state})
+
+    def test_clean_failures_no_native_or_guest_fallback(self):
+        for action, extra in (("tree", {}), ("capture", {"scene": "known-safe"}), ("launch", {}),
+                              ("tap", {"text": "label", "text_match": "contains"})):
+            with self.assertRaises(ValueError), patch.object(NATIVE, "_run_process", side_effect=AssertionError):
+                NATIVE.execute_clean_native("mobile-native", "device."+action,
+                    {"device_serial": "emulator-5554", **extra}, adb=Path("/fake/adb"),
+                    before_effect=lambda: None, device_environment={}, clean_transport=tuple)
+        p = NATIVE._run_process((sys.executable, "-c", "import sys;print('synthetic',file=sys.stderr)"),
+                                timeout_s=3, output_limit_bytes=4096, reject_stderr=True)
+        self.assertEqual((p.error, p.stdout), ("invalid_provider_output", b""))
+        p = NATIVE._run_process((sys.executable, "-c", "print('synthetic')"), timeout_s=3,
+                                output_limit_bytes=4096, discard_stdout=True)
+        self.assertEqual((p.error, p.stdout), (None, b""))
+
+    def test_clean_pipe_never_uses_file_dump_or_returns_node(self):
+        xml = _ui_xml(_ui_node_xml("android.widget.Button", resource_id="login_button",
+                                   clickable=True)).replace("com.example", "com.osome.stage").encode()
+        events = []
+        def process(argv, **kwargs):
+            self.assertIs(kwargs["clean_transport"], tuple)
+            events.append(argv)
+            self.assertNotIn("login_button", " ".join(argv))
+            if argv[1] == "-s":
+                self.assertEqual(argv[3:], ("shell", "-T", "-n",
+                    "set -o pipefail && /system/bin/uiautomator dump /proc/self/fd/1 | /system/bin/cat"))
+                return NATIVE._ProcessOutput(xml + b"UI hierchary dumped to: /proc/self/fd/1\n", 0)
+            return NATIVE._ProcessOutput(VERSION.encode() if argv[1] == "--version" else b"", 0)
+        with patch.object(NATIVE, "_run_process", side_effect=process):
+            result = NATIVE.execute_clean_native("mobile-native", "device.tap",
+                {"device_serial": "emulator-5554", "resource_id": "login_button"},
+                executable=Path(sys.executable), expected_version=VERSION,
+                before_effect=lambda: events.append("check"), device_environment={},
+                adb=Path("/fixture/adb"), clean_transport=tuple)
+        self.assertIsNone(result.error)
+        self.assertEqual([e if e == "check" else e[1] for e in events],
+                         ["check", "-s", "check", "--version", "check", "tap"])
+        self.assertEqual(result.data, {"dispatched": True})
+
     def run_tap(self, xml, arguments=None, *, custody_error=None, lookup_error=None,
                 tap_error=None, callback=True, version_error=None):
         self.events = []

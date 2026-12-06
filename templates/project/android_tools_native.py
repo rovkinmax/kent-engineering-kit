@@ -157,6 +157,8 @@ def execute_android_native(
     staging_dir: Path | None = None,
     before_effect: Callable[[], None] | None = None,
     device_environment: Mapping[str, str] | None = None,
+    discard_status_output: bool = False,
+    _clean_transport=None,
 ) -> NativeResult:
     """Execute one closed native operation without shell expansion or retries."""
 
@@ -200,10 +202,18 @@ def execute_android_native(
     command_prefix = ("--no-metrics",) if provider_id == "google-android" else ()
     managed = device_environment is not None
     process_options = {"env": device_environment} if managed else {}
+    if _clean_transport is not None:
+        if before_effect is None or not managed:
+            return _not_started("lease_lost")
+        try:
+            before_effect()
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError):
+            return _not_started("lease_lost")
+        process_options.update(clean_transport=_clean_transport)
     observation_options = {**process_options, "cwd": Path("/")} if managed else {}
     version_output = _run_process(
         (str(executable_path), *command_prefix, "--version"),
-        timeout_s=min(5.0, timeout) if deadline is not None else 5.0,
+        timeout_s=min(5.0, timeout) if deadline is not None or _clean_transport is not None else 5.0,
         output_limit_bytes=min(output_limit, 4096),
         **observation_options,
     )
@@ -261,6 +271,7 @@ def execute_android_native(
         timeout_s=timeout,
         output_limit_bytes=output_limit,
         cwd=Path("/") if managed else spec.cwd,
+        **({"discard_stdout": True} if discard_status_output else {}),
         **process_options,
     )
     if result.error is not None:
@@ -287,6 +298,74 @@ def execute_android_native(
         data=data,
         artifacts=tuple(artifacts),
     )
+
+
+_CLEAN_ACTIONS = {"device.input", "device.key", "device.swipe", "device.tap",
+                  "device.assert-visible", "device.assert-gone"}
+_GUEST_DUMP = "set -o pipefail && /system/bin/uiautomator dump /proc/self/fd/1 | /system/bin/cat"
+_DUMP_END = b"UI hierchary dumped to: /proc/self/fd/1\n"
+
+
+def validate_clean_action(operation, arguments):
+    if operation not in _CLEAN_ACTIONS or {"text_match", "case_sensitive"} & arguments.keys():
+        raise _InputError("unsupported_operation")
+    _build_call("mobile-native", operation, arguments, source_root=None, staging_dir=None)
+
+
+def execute_clean_native(provider_id, operation, arguments, *, adb, before_effect,
+                         device_environment, clean_transport, timeout_s=30, output_limit_bytes=1048576, **options):
+    """Only scoped selector observations may access hierarchy bytes, transiently."""
+    validate_clean_action(operation, arguments)
+    if provider_id != "mobile-native" or before_effect is None or device_environment is None or not callable(clean_transport):
+        return _not_started("lease_lost")
+    selector = (operation.startswith("device.assert-") or operation == "device.tap"
+                and ("text" in arguments or "resource_id" in arguments))
+    if selector:
+        try:
+            before_effect()
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError):
+            return _not_started("lease_lost")
+        limit = _bounded_output_limit(output_limit_bytes)
+        deadline = time.monotonic() + _bounded_timeout(timeout_s)
+        frame = _run_process((str(adb), "-s", _serial(arguments), "shell", "-T", "-n", _GUEST_DUMP),
+                             timeout_s=timeout_s, output_limit_bytes=limit,
+                             cwd=Path("/"), env=device_environment, reject_stderr=True, clean_transport=clean_transport)
+        if frame.error or frame.exit_code != 0 or not frame.stdout.endswith(_DUMP_END):
+            return NativeResult("unknown", "not_dispatched", "drain_unknown")
+        try:
+            body = frame.stdout[:-len(_DUMP_END)]
+            if not body.rstrip().endswith(b"</hierarchy>"):
+                raise _InputError("invalid_provider_output")
+            nodes, redacted = _validate_native_ui_xml(body, limit, clean=True)
+        except _InputError:
+            return NativeResult("unknown", "not_dispatched", "drain_unknown")
+        if not nodes or any(n["package"] != "com.osome.stage" for n in nodes):
+            return NativeResult("completed", "not_dispatched", "assertion_failed")
+        field, value = _selector(arguments)
+        matches = [n for n in nodes if (n.get(field) == value if field == "resource_id" else
+                    value != "<redacted>" and value in (n.get("text"), n.get("content_desc")))]
+        if redacted and field == "text" and not matches:
+            return NativeResult("completed", "not_dispatched", "assertion_failed")
+        if operation != "device.tap":
+            count = len(matches)
+            data = {"visible": bool(count), "match_count": count}
+            if field == "resource_id" and count == 1:
+                data.update(matches[0].get("field_projection", {}))
+            return NativeResult("completed", "not_applicable",
+                                None if bool(count) == (operation == "device.assert-visible")
+                                else "assertion_failed", data)
+        try:
+            x, y = _selector_tap_coordinates(matches, (field, value, "exact", True))
+        except _InputError as error:
+            return NativeResult("completed", "not_dispatched", error.code)
+        arguments = {"device_serial": arguments["device_serial"], "x": x, "y": y}
+        timeout_s = deadline - time.monotonic()
+        if timeout_s < 0.1:
+            return _not_started("query_timeout")
+    return execute_android_native(provider_id, operation, arguments, before_effect=before_effect,
+                                  device_environment=device_environment, timeout_s=timeout_s,
+                                  output_limit_bytes=output_limit_bytes, discard_status_output=True,
+                                  _clean_transport=clean_transport, **options)
 
 
 def _not_started(error: str) -> NativeResult:
@@ -718,7 +797,18 @@ def _run_process(
     output_limit_bytes: int,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    discard_stdout: bool = False, reject_stderr: bool = False,
+    clean_transport=None,
 ) -> _ProcessOutput:
+    if clean_transport is not None:
+        try:
+            argv = clean_transport(argv)
+        except (OSError, ValueError):
+            return _ProcessOutput(b"", None, "provider_unavailable")
+    def settle(process, deadline):
+        if clean_transport is not None:
+            return _settle_group(process, deadline, live_only=True)
+        return _settle_group(process, deadline)
     try:
         process = subprocess.Popen(
             list(argv),
@@ -736,6 +826,7 @@ def _run_process(
 
     assert process.stdout is not None and process.stderr is not None
     streams = {process.stdout: bytearray(), process.stderr: bytearray()}
+    received = 0
     selector = selectors.DefaultSelector()
     failure: str | None = None
     interrupted: BaseException | None = None
@@ -759,33 +850,39 @@ def _run_process(
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
-                    total = sum(len(value) for value in streams.values())
-                    available = output_limit_bytes - total
-                    buffer = streams[key.fileobj]
+                    available = output_limit_bytes - received
+                    received += len(chunk)
                     if len(chunk) > available:
-                        if available > 0:
-                            buffer.extend(chunk[:available])
+                        if clean_transport is None and not discard_stdout and not reject_stderr and available > 0:
+                            streams[key.fileobj].extend(chunk[:available])
                         failure = "observation_limit"
                         break
-                    buffer.extend(chunk)
+                    if clean_transport is None and not discard_stdout and not reject_stderr:
+                        streams[key.fileobj].extend(chunk)
+                    elif key.fileobj is process.stderr:
+                        if reject_stderr:
+                            failure = "invalid_provider_output"
+                            break
+                    elif not discard_stdout:
+                        streams[key.fileobj].extend(chunk)
                 if failure is not None:
                     break
             if failure is not None:
                 cleanup_deadline = time.monotonic() + GROUP_CLEANUP_SECONDS
-                settled = _settle_group(process, cleanup_deadline)
+                settled = settle(process, cleanup_deadline)
                 drained = _drain_pipes(selector, cleanup_deadline)
                 if not settled or not drained:
                     failure = "drain_unknown"
             else:
                 process.wait()
                 cleanup_deadline = time.monotonic() + GROUP_CLEANUP_SECONDS
-                if not _settle_group(process, cleanup_deadline):
+                if not settle(process, cleanup_deadline):
                     failure = "drain_unknown"
                     _drain_pipes(selector, cleanup_deadline)
     except BaseException as error:
         interrupted = error
         cleanup_deadline = time.monotonic() + GROUP_CLEANUP_SECONDS
-        settled = _settle_group(process, cleanup_deadline)
+        settled = settle(process, cleanup_deadline)
         drained = _drain_pipes(selector, cleanup_deadline)
         if not settled or not drained:
             failure = "drain_unknown"
@@ -849,7 +946,11 @@ def _signal_group(
         return "unknown"
 
 
-def _settle_group(process: subprocess.Popen[bytes], deadline: float) -> bool:
+def _settle_group(process: subprocess.Popen[bytes], deadline: float, *, live_only=False) -> bool:
+    def send(number):
+        if live_only and process.poll() is not None:
+            return "observe_only"
+        return _signal_group(process, number, deadline)
     state = _group_state(process, deadline)
     if state == "absent":
         try:
@@ -859,7 +960,7 @@ def _settle_group(process: subprocess.Popen[bytes], deadline: float) -> bool:
         return True
     if state == "unknown":
         return False
-    if _signal_group(process, signal.SIGTERM, deadline) == "unknown":
+    if send(signal.SIGTERM) == "unknown":
         return False
 
     kill_at = min(deadline, time.monotonic() + GROUP_TERM_GRACE_SECONDS)
@@ -875,7 +976,7 @@ def _settle_group(process: subprocess.Popen[bytes], deadline: float) -> bool:
         if state == "unknown":
             return False
         if not kill_sent and time.monotonic() >= kill_at:
-            if _signal_group(process, signal.SIGKILL, deadline) == "unknown":
+            if send(signal.SIGKILL) == "unknown":
                 return False
             kill_sent = True
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
@@ -1133,8 +1234,7 @@ def _read_bounded_file(path: Path, size_limit: int) -> bytes:
 
 
 def _validate_native_ui_xml(
-    content: bytes,
-    output_limit: int,
+    content: bytes, output_limit: int, *, clean=False,
 ) -> tuple[list[dict[str, Any]], bool]:
     if len(content) > output_limit:
         raise _InputError("observation_limit")
@@ -1148,11 +1248,12 @@ def _validate_native_ui_xml(
         stack: list[str] = []
         depth = 0
         node_count = 0
+        window_count = 0
         root_seen = False
         has_redacted_text = False
 
         def consume_events() -> None:
-            nonlocal depth, node_count, root_seen, has_redacted_text
+            nonlocal depth, node_count, window_count, root_seen, has_redacted_text
             for event, element in parser.read_events():
                 if event == "start":
                     if depth >= MAX_UI_XML_DEPTH:
@@ -1164,6 +1265,10 @@ def _validate_native_ui_xml(
                     else:
                         if element.tag != "node" or stack[-1] not in {"hierarchy", "node"}:
                             raise _InputError("invalid_provider_output")
+                        if clean and depth == 1:
+                            window_count += 1
+                            if window_count != 1:
+                                raise _InputError("invalid_provider_output")
                         attributes = element.attrib
                         required = {"class", "bounds", "clickable", "password"}
                         if required - set(attributes):
@@ -1185,6 +1290,17 @@ def _validate_native_ui_xml(
                             "clickable": attributes["clickable"] == "true",
                             "password": attributes["password"] == "true",
                         }
+                        if clean:
+                            node["package"] = attributes.get("package")
+                            if class_name == "android.widget.EditText" and attributes.get("focused") in {"true", "false"}:
+                                state = "unknown"
+                                text = attributes.get("text")
+                                if (attributes["password"] == "false" and text is not None
+                                        and attributes.get("showing-hint") == "false"
+                                        and not any(ch in "*•●" for ch in text)):
+                                    state = "prefilled" if text else "empty"
+                                node["field_projection"] = {"focused": attributes["focused"] == "true",
+                                                            "field_state": state}
                         if "NAF" in attributes:
                             node["naf"] = attributes["NAF"] == "true"
                         if "enabled" in attributes:
@@ -1232,7 +1348,7 @@ def _validate_native_ui_xml(
     except (ET.ParseError, UnicodeDecodeError, RecursionError, ValueError) as error:
         raise _InputError("invalid_provider_output") from error
 
-    if not root_seen or depth != 0 or stack:
+    if not root_seen or depth != 0 or stack or (clean and window_count != 1):
         raise _InputError("invalid_provider_output")
     return result, has_redacted_text
 

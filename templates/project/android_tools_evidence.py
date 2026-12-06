@@ -45,13 +45,18 @@ _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _NATIVE_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_CLEAN_CUSTODY = "task-clean-lease-v1"
+_CLEAN_OPERATIONS = {
+    "device.input", "device.key", "device.swipe", "device.tap",
+    "device.assert-visible", "device.assert-gone",
+}
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
 _MEDIA = re.compile(r"[a-z0-9.+-]+/[a-z0-9.+-]+\Z")
 _TARGET = re.compile(r"[A-Za-z0-9_.:-]+@[A-Za-z0-9_.-]+\Z")
 _SERIAL = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _CONTEXT_FIELDS = {
     "source_revision", "source_fingerprint", "target", "device_serial",
-    "lease_id", "generation", "package_name", "build_variant", "attempt_id",
+    "lease_id", "generation", "package_name", "build_variant", "attempt_id", "custody",
 }
 _TRANSPORTS = {"not_started", "completed", "failed", "timed_out", "unknown"}
 _EFFECTS = {"not_dispatched", "not_applicable", "observed", "unknown"}
@@ -606,6 +611,7 @@ def _run_info(run: Path, invocation_id: str) -> dict[str, Any]:
         "path": run, "started_ns": started_ns, "state": state, "size": size,
         "extra": extra, "reservation": reservation, "entries": entries,
         "contribution": size + extra, "managed": "attempt_id" in started["context"],
+        "custody": started["context"].get("custody"),
     }
 
 
@@ -879,6 +885,10 @@ def _context(value: Mapping[str, Any]) -> dict[str, Any]:
         elif key == "device_serial":
             if not isinstance(item, str) or not _SERIAL.fullmatch(item):
                 raise EvidenceError("invalid device_serial")
+            result[key] = item
+        elif key == "custody":
+            if item != _CLEAN_CUSTODY:
+                raise EvidenceError("invalid custody marker")
             result[key] = item
         else:
             result[key] = _token(item, key)
@@ -1690,6 +1700,14 @@ def _append_export(run: Path, record: Mapping[str, Any]) -> None:
         os.close(parent)
 
 
+def _sync_export_directory(run: Path) -> None:
+    parent = _dirfd(run)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def _write_export_reservation_locked(run: Path, invocation_id: str,
                                      info: Mapping[str, Any]) -> int:
     existing = _read_reservation(run, invocation_id)
@@ -1714,8 +1732,28 @@ def _require_explicit_evidence(info: Mapping[str, Any]) -> None:
         raise BindingError("managed invocation requires authorized managed export")
 
 
+def _reject_public_clean_export(info: Mapping[str, Any]) -> None:
+    if info.get("custody") == _CLEAN_CUSTODY:
+        raise BindingError("clean invocation requires the internal clean export")
+
+
+def _require_clean_record(run: Path, invocation_id: str) -> dict[str, Any]:
+    started, _ = _read_started(run, invocation_id)
+    manifest = _run_manifest(run, started, invocation_id)
+    if started["context"].get("custody") != _CLEAN_CUSTODY:
+        raise BindingError("clean export requires marked provenance")
+    if (set(started["context"]) != {
+            "custody", "lease_id", "generation", "device_serial",
+        } or manifest is None or manifest.get("provider") != "mobile-native"
+            or manifest.get("operation") not in _CLEAN_OPERATIONS
+            or manifest.get("artifacts") != []):
+        raise EvidenceError("clean export requires a finished artifact-free record")
+    return manifest
+
+
 def _prepare_export_pin(run: Path, invocation_id: str, *,
-                        max_bytes: int, max_age_seconds: int) -> int:
+                        max_bytes: int, max_age_seconds: int,
+                        allow_clean: bool = False) -> int:
     """Atomically acquire an export pin and publish its capacity reservation."""
     def check_before_creating_missing_lock() -> None:
         # Ordinary reopens validate under their existing pin. For a partial
@@ -1723,6 +1761,10 @@ def _prepare_export_pin(run: Path, invocation_id: str, *,
         started, _ = _read_started(run, invocation_id)
         _run_manifest(run, started, invocation_id)
         _require_explicit_evidence({"managed": "attempt_id" in started["context"]})
+        if allow_clean:
+            _require_clean_record(run, invocation_id)
+        else:
+            _reject_public_clean_export({"custody": started["context"].get("custody")})
 
     while True:
         try:
@@ -1744,6 +1786,10 @@ def _prepare_export_pin(run: Path, invocation_id: str, *,
             else:
                 info = _run_info(run, invocation_id)
                 _require_explicit_evidence(info)
+                if allow_clean:
+                    _require_clean_record(run, invocation_id)
+                else:
+                    _reject_public_clean_export(info)
                 _write_export_reservation_locked(run, invocation_id, info)
                 reservation_published = True
                 _cleanup_locked(
@@ -1788,7 +1834,9 @@ def export_run(handle: RunHandle, binding: Mapping[str, Any], *, helper: str | o
         with lease.guard:
             if lease.fd is None:
                 raise EvidenceError("run invocation has already been released")
-            _require_explicit_evidence(_run_info(run, handle.invocation_id))
+            info = _run_info(run, handle.invocation_id)
+            _require_explicit_evidence(info)
+            _reject_public_clean_export(info)
             return _export_pinned(
                 handle, run, identity, args, helper_path, interface, include_artifacts,
                 max_bytes, max_age_seconds,
@@ -1833,6 +1881,7 @@ def _export_pinned(handle: RunHandle, run: Path, identity: Mapping[str, str],
         _paths(handle)
         info = _run_info(run, handle.invocation_id)
         _require_explicit_evidence(info)
+        _reject_public_clean_export(info)
         if temporary_run is not None:
             temporary_run["validated"] = True
         root_lock = _lock(run.parent, ".retention.lock")
@@ -1972,6 +2021,267 @@ def _export_pinned(handle: RunHandle, run: Path, identity: Mapping[str, str],
         if export_lock is not None:
             _unlock(export_lock)
         _unlock(record_lock)
+
+
+def _clean_export_record(attempt: int, status: str, *, binding_sha: str,
+                         identity: Mapping[str, str], manifest_sha: str,
+                         attachment_sha: str, reason: str = "",
+                         attachment_size: int, exported: bool = False) -> dict[str, Any]:
+    rows = []
+    if exported:
+        rows.append({
+            "sha256": attachment_sha,
+            "size_bytes": attachment_size,
+            "locator": (f"tasks/{identity['task_key']}/artifacts/attachments/objects/"
+                        f"{attachment_sha}"),
+        })
+    return {
+        "schema": "android-tools-export-v1",
+        "attempt": attempt,
+        "at": _time(),
+        "status": status,
+        "reason_code": reason,
+        "interface": "workflow",
+        "binding_sha256": binding_sha,
+        "binding": dict(identity),
+        "manifest_sha256": manifest_sha,
+        "attachment_sha256s": [attachment_sha],
+        "exported_attachments": rows,
+        "custody": _CLEAN_CUSTODY,
+    }
+
+
+def _clean_history_state(history: list[dict[str, Any]], *,
+                         binding_sha: str, identity: Mapping[str, str],
+                         manifest_sha: str, attachment_sha: str,
+                         attachment_size: int,
+                         ) -> tuple[bool, int | None]:
+    required = {
+        "schema", "attempt", "at", "status", "reason_code", "interface",
+        "binding_sha256", "binding", "manifest_sha256", "attachment_sha256s",
+        "exported_attachments", "custody",
+    }
+    intent = False
+    attested_attempt = None
+    for entry in history:
+        if (set(entry) != required or entry.get("schema") != "android-tools-export-v1"
+                or entry.get("custody") != _CLEAN_CUSTODY
+                or entry.get("interface") != "workflow"
+                or entry.get("binding_sha256") != binding_sha
+                or entry.get("binding") != dict(identity)
+                or entry.get("manifest_sha256") != manifest_sha
+                or entry.get("attachment_sha256s") != [attachment_sha]
+                or type(entry.get("attempt")) is not int or entry["attempt"] < 1
+                or not isinstance(entry.get("at"), str)
+                or not isinstance(entry.get("reason_code"), str)
+                or entry.get("status") not in {"blocked", "pending", "unknown", "exported"}
+                or not isinstance(entry.get("exported_attachments"), list)):
+            raise EvidenceError("clean export history conflicts with the request")
+        _timestamp_ns(entry["at"])
+        if (entry["status"] == "pending" and entry["reason_code"]
+                or entry["status"] in {"blocked", "unknown"} and not entry["reason_code"]):
+            raise EvidenceError("clean export history has an invalid outcome")
+        if entry["status"] == "exported":
+            if (entry["reason_code"]
+                    or not _attachment_rows_match(
+                        entry["exported_attachments"],
+                        ((attachment_sha, attachment_size),),
+                        identity["task_key"],
+                    )):
+                raise EvidenceError("clean export history is not a valid attestation")
+            attested_attempt = entry["attempt"]
+        elif entry["exported_attachments"]:
+            raise EvidenceError("clean export history is not a valid intent")
+        if entry["status"] in {"pending", "unknown", "exported"}:
+            intent = True
+    return intent, attested_attempt
+
+
+def _clean_export_pinned(handle: RunHandle, run: Path,
+                         identity: Mapping[str, str], args: Mapping[str, str],
+                         helper_path: Path, expected_manifest_sha: str,
+                         expected_attachment_sha: str | None,
+                         max_bytes: int, max_age_seconds: int,
+                         temporary_run: dict[str, bool] | None = None) -> ExportResult:
+    record_lock = _lock(run, ".record.lock")
+    export_lock: int | None = None
+    try:
+        export_lock = _lock(run, ".export.lock")
+        _paths(handle)
+        info = _run_info(run, handle.invocation_id)
+        _require_explicit_evidence(info)
+        if info["custody"] != _CLEAN_CUSTODY:
+            raise BindingError("clean export requires marked provenance")
+        if temporary_run is not None:
+            temporary_run["validated"] = True
+        _require_clean_record(run, handle.invocation_id)
+        manifest_raw = _read_file(run, "manifest.json", MAX_EVIDENCE_METADATA_BYTES)
+        manifest_sha = _sha(manifest_raw)
+        if manifest_sha != expected_manifest_sha:
+            raise EvidenceError("clean manifest digest differs")
+        try:
+            manifest = json.loads(manifest_raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise EvidenceError("invalid run manifest") from error
+        if (not isinstance(manifest, dict)
+                or manifest.get("schema") != "android-tools-run-v1"
+                or manifest.get("state") != "finished"
+                or manifest.get("invocation_id") != handle.invocation_id
+                or manifest.get("context", {}).get("custody") != _CLEAN_CUSTODY
+                or manifest.get("artifacts") != []):
+            raise EvidenceError("clean export requires a finished artifact-free record")
+        envelope = _json({
+            "schema": "android-tools-evidence-export-v1",
+            "binding": identity,
+            "manifest_sha256": manifest_sha,
+            "manifest": manifest,
+        }) + b"\n"
+        if len(envelope) > MAX_RECORD_BYTES:
+            raise EvidenceError("export envelope exceeds size limit")
+        attachment_sha = _sha(envelope)
+        if (expected_attachment_sha is not None
+                and expected_attachment_sha != attachment_sha):
+            raise EvidenceError("attested clean attachment digest differs")
+
+        root_lock = _lock(run.parent, ".retention.lock")
+        try:
+            _write_export_reservation_locked(run, handle.invocation_id, info)
+            _cleanup_locked(
+                run.parent, max_bytes=max_bytes,
+                max_age_seconds=max_age_seconds,
+            )
+        finally:
+            _unlock(root_lock)
+
+        binding_sha = _sha(_json({"interface": "workflow", "binding": args}))
+        history = _history(run)
+        intent, attested_attempt = _clean_history_state(
+            history, binding_sha=binding_sha, identity=identity,
+            manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+            attachment_size=len(envelope),
+        )
+        if expected_attachment_sha is not None and attested_attempt is None:
+            raise EvidenceError("retained clean attachment has no prior attestation")
+
+        valid, reason = _confirm_workflow(helper_path, args)
+        if not valid:
+            attempt = _next_export_attempt(history)
+            _append_export(run, _clean_export_record(
+                attempt, "blocked", binding_sha=binding_sha, identity=identity,
+                manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+                attachment_size=len(envelope), reason=reason,
+            ))
+            return ExportResult("blocked", manifest_sha, (attachment_sha,), attempt, reason)
+
+        if intent:
+            readback, reason = _read_attachment(helper_path, args, attachment_sha)
+            if readback != envelope or reason:
+                if not reason:
+                    reason = "readback_mismatch"
+                attempt = _next_export_attempt(history)
+                _append_export(run, _clean_export_record(
+                    attempt, "unknown", binding_sha=binding_sha, identity=identity,
+                    manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+                    attachment_size=len(envelope), reason=reason,
+                ))
+                return ExportResult("unknown", manifest_sha, (attachment_sha,), attempt, reason)
+            if attested_attempt is not None:
+                return ExportResult("exported", manifest_sha, (attachment_sha,), attested_attempt)
+            attempt = _next_export_attempt(history)
+            _append_export(run, _clean_export_record(
+                attempt, "exported", binding_sha=binding_sha, identity=identity,
+                manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+                attachment_size=len(envelope), exported=True,
+            ))
+            return ExportResult("exported", manifest_sha, (attachment_sha,), attempt)
+
+        attempt = _next_export_attempt(history)
+        _append_export(run, _clean_export_record(
+            attempt, "pending", binding_sha=binding_sha, identity=identity,
+            manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+            attachment_size=len(envelope),
+        ))
+        _sync_export_directory(run)
+        ok, reason = _write_attachment(helper_path, "workflow", args, envelope)
+        if not ok:
+            _append_export(run, _clean_export_record(
+                attempt, "unknown", binding_sha=binding_sha, identity=identity,
+                manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+                attachment_size=len(envelope), reason=reason,
+            ))
+            return ExportResult("unknown", manifest_sha, (attachment_sha,), attempt, reason)
+        readback, reason = _read_attachment(helper_path, args, attachment_sha)
+        if readback != envelope or reason:
+            if not reason:
+                reason = "readback_mismatch"
+            _append_export(run, _clean_export_record(
+                attempt, "unknown", binding_sha=binding_sha, identity=identity,
+                manifest_sha=manifest_sha, attachment_sha=attachment_sha,
+                attachment_size=len(envelope), reason=reason,
+            ))
+            return ExportResult("unknown", manifest_sha, (attachment_sha,), attempt, reason)
+        _append_export(run, _clean_export_record(
+            attempt, "exported", binding_sha=binding_sha, identity=identity,
+            manifest_sha=manifest_sha, attachment_sha=attachment_sha, exported=True,
+            attachment_size=len(envelope),
+        ))
+        return ExportResult("exported", manifest_sha, (attachment_sha,), attempt)
+    finally:
+        if export_lock is not None:
+            _unlock(export_lock)
+        _unlock(record_lock)
+
+
+def export_clean_run(handle: RunHandle, binding: Mapping[str, Any], *,
+                     helper: str | os.PathLike[str], manifest_sha256: str,
+                     attachment_sha256: str | None = None,
+                     max_bytes: int = DEFAULT_MAX_BYTES,
+                     max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS) -> ExportResult:
+    """Privately export one marked, artifact-free workflow record."""
+    max_bytes, max_age_seconds = _retention_limits(max_bytes, max_age_seconds)
+    expected_manifest_sha = _digest(manifest_sha256, "manifest hash")
+    if attachment_sha256 is not None:
+        _digest(attachment_sha256, "attachment hash")
+    helper_path = _helper(helper, "workflow")
+    identity, args = _binding(binding, "workflow")
+    if "native_task_id" not in args:
+        raise BindingError("clean export requires an ordinary R2 Task binding")
+    _, run, _, _ = _handle_paths(handle)
+    lease = handle._lease
+    if lease is not None:
+        with lease.guard:
+            if lease.fd is None:
+                raise EvidenceError("run invocation has already been released")
+            return _clean_export_pinned(
+                handle, run, identity, args, helper_path, expected_manifest_sha,
+                attachment_sha256, max_bytes, max_age_seconds,
+            )
+    activity_fd = _prepare_export_pin(
+        run, handle.invocation_id, max_bytes=max_bytes,
+        max_age_seconds=max_age_seconds, allow_clean=True,
+    )
+    temporary_run = {"validated": True}
+    try:
+        return _clean_export_pinned(
+            handle, run, identity, args, helper_path, expected_manifest_sha,
+            attachment_sha256, max_bytes, max_age_seconds, temporary_run,
+        )
+    finally:
+        root_lock = None
+        try:
+            if temporary_run["validated"]:
+                root_lock = _lock(run.parent, ".retention.lock")
+                try:
+                    try:
+                        _unlink_private_file(run, "reservation.json")
+                    finally:
+                        _unlock(activity_fd)
+                        activity_fd = -1
+                finally:
+                    _unlock(root_lock)
+        finally:
+            if activity_fd >= 0:
+                _unlock(activity_fd)
 
 
 __all__ = [

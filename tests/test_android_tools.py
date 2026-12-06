@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 import runpy
+import socket
 import subprocess
 import sys
+import zipfile
 from unittest.mock import patch
 from unittest.mock import Mock
 from types import SimpleNamespace
@@ -26,6 +28,506 @@ loader.exec_module(facade)
 
 
 class BundleTests(unittest.TestCase):
+    def test_literal_handoff_retains_process_root_and_suppresses_malformed_argv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            launcher = home / facade._CLEAN_INSTALLATION
+            launcher.parent.mkdir(parents=True, mode=0o700)
+            launcher.write_bytes(SOURCE.read_bytes())
+            marker = "synthetic-private-argv"
+            wrapper = ("import runpy,sys; from pathlib import Path; "
+                       "sys.argv=sys.argv[1:]; f=runpy.run_path(sys.argv[0])['main']; "
+                       "f.__globals__['_clean_account_home']=lambda: Path(sys.argv[0]).parents[4]\n"
+                       "try:\n f()\nexcept ValueError:\n sys.exit(1)")
+            rejected = subprocess.run([sys.executable, "-ISB", "-c", wrapper,
+                                       str(launcher), "--config", "/unused", "device", "input",
+                                       "--unexpected", marker], cwd="/", capture_output=True, timeout=10)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(rejected.stderr, b"")
+            self.assertNotIn(marker.encode(), rejected.stdout)
+            python = Path(sys.executable).resolve()
+            controller = home / "controller"
+            controller.write_text("import os,sys\nassert sys.flags.isolated and sys.flags.no_site\n"
+                                  "assert sys.argv[1]=='direct-device' and sys.argv[6:9]==['device','input','--arguments']\n"
+                                  "assert sys.argv[9]=='{\"text\": \"synthetic-private-argv\"}'\n"
+                                  "print(os.getpid())\n")
+            config = launcher.with_name(facade._CLEAN_CONFIG)
+            child = subprocess.Popen([str(python), "-ISB", "-c",
+                "import runpy,sys; f=runpy.run_path(sys.argv[1])['direct_handoff'];"
+                "from pathlib import Path; f(Path(sys.argv[1]),sys.argv[2],"
+                "{'python':{'path':sys.executable},'controller':{'path':sys.argv[3]}},'input',sys.argv[4])",
+                str(launcher), str(config), str(controller), json.dumps({"text":marker})],
+                cwd="/", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                out, err = child.communicate(timeout=10)
+                self.assertEqual((child.returncode, out.strip(), err), (0, str(child.pid).encode(), b""))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
+
+    def test_selected_pair_pins_config_controller_python_and_bundle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            launcher = home / facade._CLEAN_INSTALLATION
+            root = launcher.parent
+            root.mkdir(parents=True, mode=0o700)
+            launcher.write_bytes(SOURCE.read_bytes())
+            for name in facade.BUNDLE_HASHES:
+                (root / name).write_bytes(SOURCE.with_name(name).read_bytes())
+            config = root / facade._CLEAN_CONFIG
+            controller = home / "settings/.kent/scripts/workflow-android-lease"
+            controller.parent.mkdir(parents=True)
+            controller.write_text("fixture")
+            python = Path(sys.executable).resolve(strict=True)
+            def pin(path):
+                return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            host_config = home / ".local/state/resource-lease/android-host/host.json"
+            host_config.parent.mkdir(parents=True)
+            host_config.write_text(json.dumps({"sdk": str(home / "sdk")}))
+            host_config.chmod(0o600)
+            value = dict(schema="android-tools-clean-lease-v1",
+                         records_directory=str(home / ".local/state/appsome-android-task-evidence"),
+                         source_root=str(home), timeout_seconds=10, output_limit_bytes=4096,
+                         retention=dict(max_age_seconds=60, max_bytes=1048576),
+                         mobile_native=dict(version="4.4.1", executable="/native", sha256="a"*64),
+                         resource_lease=dict(executable="/lease", sha256="a"*64,
+                                             config=str(host_config), config_sha256=pin(host_config)["sha256"]),
+                         android_sdk=dict(root=str(home / "sdk"), adb_sha256="a"*64))
+            config.write_text(json.dumps(value))
+            config.chmod(0o600)
+            fingerprint = hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+            record = dict(schema="android-tools-clean-direct-v1", config=pin(config), fingerprint=fingerprint,
+                          controller=pin(controller), python=pin(python))
+            owner = root / facade._CLEAN_OWNER
+            raw = '{"text": "synthetic-only", "device_serial": "emulator-5576"}'
+            with patch.object(facade, "__file__", str(launcher)), patch.object(
+                facade, "_clean_account_home", return_value=home
+            ), patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))), patch.object(
+                facade, "verify_clean_pins"
+            ), patch.object(
+                os, "execv", side_effect=SystemExit
+            ) as replace:
+                with self.assertRaisesRegex(facade.Error, "clean_owner_unqualified"):
+                    facade.qualify_clean_pair(config, expected_controller=controller)
+                owner.write_text(json.dumps(record))
+                owner.chmod(0o600)
+                with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
+                    facade.qualify_clean_pair(root / "different", expected_controller=controller)
+                parent_mode = root.parent.stat().st_mode & 0o777
+                try:
+                    root.parent.chmod(0o770)
+                    with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
+                        facade.qualify_clean_pair(config, expected_controller=controller)
+                finally:
+                    root.parent.chmod(parent_mode)
+                with self.assertRaisesRegex(facade.Error, "clean_owner_mismatch"):
+                    facade.qualify_clean_pair(config, expected_controller=home / controller.name)
+                bundle = facade.load_bundle()
+                with patch.object(facade, "load_bundle", return_value=bundle), patch.object(
+                    bundle["android_tools_custody"], "_qualified_transport_host", side_effect=[False, True],
+                ):
+                    with self.assertRaisesRegex(facade.Error, "clean_transport_unqualified"):
+                        facade.qualify_clean_pair(config, expected_controller=controller)
+                    pair = facade.qualify_clean_pair(config, expected_controller=controller)
+                self.assertEqual(set(pair), {"owner", "configuration", "bundle"})
+                self.assertEqual(pair["owner"], record)
+                self.assertEqual(pair["configuration"], value)
+                closure = {"launcher_sha256": pin(launcher)["sha256"], "bundle_sha256s": facade.BUNDLE_HASHES}
+                self.assertEqual(pair["bundle"]["installation_id"], hashlib.sha256(
+                    json.dumps(closure, separators=(",", ":"), sort_keys=True).encode(),
+                ).hexdigest())
+                with self.assertRaises(SystemExit):
+                    facade.direct_handoff(launcher, str(config), pair["owner"], "input", raw)
+                self.assertEqual(replace.call_args.args, (str(python), [str(python), "-I", "-S", "-B",
+                    str(controller), "direct-device", "--launcher", str(launcher), "--config", str(config),
+                    "device", "input", "--arguments", raw]))
+                config.write_text(json.dumps(value, indent=2))
+                with self.assertRaisesRegex(facade.Error, "clean_owner_mismatch"):
+                    facade.qualify_clean_pair(config, expected_controller=controller)
+                config.write_text(json.dumps(value))
+                controller.write_text("changed")
+                with self.assertRaisesRegex(facade.Error, "clean_owner_mismatch"):
+                    facade.qualify_clean_pair(config, expected_controller=controller)
+                self.assertEqual(replace.call_count, 1)
+                controller.write_text("fixture")
+                (root / next(iter(facade.BUNDLE_HASHES))).write_text("changed")
+                with self.assertRaisesRegex(facade.Error, "bundle_mismatch"):
+                    facade.qualify_clean_pair(config, expected_controller=controller)
+
+    def test_generic_bundle_qualification_is_not_selected_by_directory_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "clean-lease-v1"
+            root.mkdir()
+            launcher = root / "android-tools"
+            launcher.write_bytes(SOURCE.read_bytes())
+            for name in facade.BUNDLE_HASHES:
+                (root / name).write_bytes(SOURCE.with_name(name).read_bytes())
+            child = subprocess.run([sys.executable, "-ISB", str(launcher), "bundle", "qualify"],
+                                   cwd="/", check=True, capture_output=True, timeout=10)
+            self.assertEqual(child.stderr, b"")
+            self.assertEqual(json.loads(child.stdout)["schema"], "android-tools-bundle-qualification-v1")
+
+    def test_clean_provider_format_is_not_a_magic_prefix_or_a_wheel(self):
+        prefix = b"#!/usr/bin/env python3\n"
+        from io import BytesIO
+        fixture = BytesIO(prefix)
+        fixture.seek(0, os.SEEK_END)
+        with zipfile.ZipFile(fixture, "a") as archive:
+            for path in ("__main__.py", "resourcelease/__main__.py", "resourcelease/android_cli.py"):
+                archive.writestr(path, "# fixture")
+        facade.verify_clean_archive(fixture.getvalue())
+        for rejected in (fixture.getvalue()[len(prefix):], prefix + b"PK\x03\x04", b"#!/usr/bin/python3\n"):
+            with self.assertRaisesRegex(facade.Error, "clean_provider_format_unqualified"):
+                facade.verify_clean_archive(rejected)
+
+    def test_partial_proof_never_routes_to_direct_owner(self):
+        argv = ["android-tools", "--config", "/config", "device", "input", "--arguments",
+                '{"device_serial":"emulator-5576","text":"synthetic-only"}']
+        cfg = {"schema":"android-tools-clean-lease-v1", "resource_lease":{"executable":"/unused"},
+               "android_sdk":{"root":"/sdk"}}
+        for key in facade._CLAIM_FIELDS:
+            with patch.dict(os.environ, {key:""}, clear=True), patch.object(sys, "argv", argv), patch.object(
+                facade, "configuration", return_value=cfg
+            ), patch.object(facade, "direct_handoff", side_effect=AssertionError), patch.object(
+                facade, "qualify_clean_pair", return_value={"configuration": cfg}
+            ), patch.object(
+                facade, "clean_records_root", return_value=Path("/fixture/records")
+            ), self.assertRaisesRegex(facade.Error, "clean_command_mismatch"):
+                facade.main()
+
+    def test_group_absence_does_not_attest_new_session_descendant(self):
+        native = facade.load_bundle()["android_tools_native"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = str(Path(directory) / "socket")
+            listener.bind(path)
+            listener.listen()
+            listener.settimeout(5)
+            child = (f"import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect({path!r});"
+                     "s.sendall(b'R'); s.recv(1); s.sendall(b'A')")
+            parent = ("import subprocess as p,sys;"
+                      f"p.Popen([sys.executable,'-c',{child!r}],start_new_session=True,"
+                      "stdin=p.DEVNULL,stdout=p.DEVNULL,stderr=p.DEVNULL)")
+            result = native._run_process((sys.executable, "-c", parent),
+                                         timeout_s=5, output_limit_bytes=4096)
+            self.assertEqual((result.exit_code, result.error), (0, None))
+            with listener.accept()[0] as conn:
+                conn.settimeout(5)
+                self.assertEqual(conn.recv(1), b"R")
+                conn.sendall(b"?")
+                self.assertEqual(conn.recv(1), b"A")
+                self.assertEqual(conn.recv(1), b"")
+
+    def test_clean_candidate_never_qualifies_or_dispatches(self):
+        with patch.object(sys, "argv", ["android-tools", "bundle", "qualify-clean-lease"]):
+            with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
+                facade.main()
+        d = "a" * 64
+        value = dict(schema="android-tools-clean-lease-v1", records_directory="/records",
+                     source_root="/source", timeout_seconds=10, output_limit_bytes=4096,
+                     retention=dict(max_age_seconds=60, max_bytes=1048576),
+                     mobile_native=dict(version="4.4.1", executable="/native", sha256=d),
+                     resource_lease=dict(executable="/lease", sha256=d, config="/host", config_sha256=d),
+                     android_sdk=dict(root="/sdk", adb_sha256=d))
+        with self.assertRaisesRegex(facade.Error, "clean_pin_mismatch"):
+            facade.verify_clean_pins(value)
+        with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
+            facade.qualify_clean_pair(Path("/unselected"))
+        for changes in ({"lease": {}}, {"timeout_seconds": True}, {"android_sdk": {"root": "/sdk"}},
+                        {"source_root": "relative"}):
+            with self.assertRaisesRegex(facade.Error, "invalid_clean_configuration"):
+                facade.validate_clean_candidate({**value, **changes})
+
+    def test_public_clean_export_is_rejected_before_opening_invocation(self):
+        evidence = SimpleNamespace()
+        evidence.open_run = lambda *args, **kwargs: self.fail("clean export opened a run")
+        with patch.object(sys, "argv", [
+            "android-tools", "--config", "/fixture/config", "evidence", "export",
+            "--arguments", '{"invocation_id":"00000000-0000-4000-8000-000000000001"}',
+            "--binding-file", "/fixture/binding", "--helper", "/fixture/workflow-project-memory",
+            "--interface", "workflow",
+        ]), patch.object(facade, "configuration", return_value={
+            "schema": "android-tools-clean-lease-v1", "records_directory": "/fixture/clean",
+            "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
+        }), patch.object(facade, "load_bundle", return_value={
+            "android_tools_evidence": evidence,
+        }), patch.object(facade, "read_private", side_effect=AssertionError("read binding")), \
+                self.assertRaisesRegex(facade.Error, "clean_public_export_disabled"):
+            facade.main()
+
+    def test_clean_records_root_is_canonical_and_validate_mode_does_not_create(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            root = home / ".local/state/appsome-android-task-evidence"
+            config = {
+                "schema": "android-tools-clean-lease-v1",
+                "records_directory": str(root),
+            }
+            account = SimpleNamespace(pw_dir=str(home))
+            with patch.object(facade.pwd, "getpwuid", return_value=account):
+                self.assertEqual(facade.clean_records_root(config), root)
+                self.assertFalse(root.exists())
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_missing"):
+                    facade.clean_records_root(config, validate_only=True)
+                root.parent.mkdir(parents=True)
+                root.mkdir(mode=0o700)
+                self.assertEqual(
+                    facade.clean_records_root(config, validate_only=True), root,
+                )
+                invalid = dict(config, records_directory=str(home / ".local/state/android-tools"))
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(invalid)
+                root.chmod(0o750)
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(config, validate_only=True)
+                root.chmod(0o700)
+                legacy_alias = home / ".local/state/android-tools"
+                legacy_alias.symlink_to(root, target_is_directory=True)
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(config, validate_only=True)
+                legacy_alias.unlink()
+                moved = root.with_name("moved-clean-records")
+                root.rename(moved)
+                root.symlink_to(moved, target_is_directory=True)
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(config, validate_only=True)
+
+    def test_internal_clean_export_entry_is_closed_and_returns_only_verified_receipt(self):
+        runpy_entry = runpy.run_path(str(SOURCE))
+        self.assertTrue(callable(runpy_entry["clean_records_root"]))
+        self.assertTrue(callable(runpy_entry["clean_evidence_export"]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config_path = root / "config.json"
+            helper = root / "workflow-project-memory"
+            config_path.write_text("{}")
+            helper.write_text("fixture")
+            config_path.chmod(0o600)
+            helper.chmod(0o700)
+            binding = {"workspace_path": str(root), "native_task_id": "task-A"}
+            request = {
+                "config": str(config_path),
+                "binding": binding,
+                "helper": str(helper),
+                "invocation_id": "00000000-0000-4000-8000-000000000001",
+                "manifest_sha256": "a" * 64,
+                "attachment_sha256": None,
+            }
+            handle = object()
+            evidence = Mock()
+            evidence.open_run.return_value = handle
+            evidence.export_clean_run.return_value = SimpleNamespace(
+                status="exported", manifest_sha256="a" * 64,
+                attachment_sha256s=("b" * 64,),
+            )
+            candidate = {
+                "schema": "android-tools-clean-lease-v1",
+                "records_directory": str(root / "records"),
+                "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
+            }
+            with patch.object(facade, "configuration", return_value=candidate), patch.object(
+                facade, "clean_records_root", return_value=root / "records",
+            ) as validate_root, patch.object(facade, "load_bundle", return_value={
+                "android_tools_evidence": evidence,
+            }):
+                result = facade.clean_evidence_export(request)
+            self.assertEqual(result, {
+                "invocation_id": request["invocation_id"],
+                "manifest_sha256": "a" * 64,
+                "attachment_sha256": "b" * 64,
+            })
+            self.assertEqual(set(result), {
+                "invocation_id", "manifest_sha256", "attachment_sha256",
+            })
+            validate_root.assert_called_once_with(candidate, validate_only=True)
+            evidence.export_clean_run.assert_called_once_with(
+                handle, binding, helper=helper, manifest_sha256="a" * 64,
+                attachment_sha256=None, max_bytes=1048576, max_age_seconds=60,
+            )
+            with self.assertRaisesRegex(facade.Error, "clean_export_rejected"):
+                facade.clean_evidence_export(request | {"extra": "private"})
+
+    def test_clean_dispatch_records_original_invocation_and_never_closes_unknown(self):
+        bundle = facade.load_bundle()
+        native = bundle["android_tools_native"]
+        custody = bundle["android_tools_custody"]
+        for failure, scope in ((None, b"BC"), ("drain_unknown", b"B"), ("lease_lost", b"B"),
+                               ("provider_failed", b"B"), ("query_timeout", b"B"),
+                               ("invalid_provider_output", b"B"), ("provider_version_mismatch", b"B"),
+                               ("final_claim", b"B"), ("unsupported_host", b"")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                receipt = root / "receipt"
+                identity = ("a"*32, 2, "emulator-5576")
+                receipt.write_text(json.dumps({"id": identity[0]}))
+                receipt.chmod(0o600)
+                read_fd, write_fd = os.pipe()
+                os.set_blocking(read_fd, False)
+                inspect_env = {"ANDROID_SERIAL": identity[2], "ANDROID_ADB_SERVER_PORT": "19551"}
+                config = {"schema": "android-tools-clean-lease-v1", "records_directory": str(root / "records"),
+                          "retention": {}, "source_root": str(root), "timeout_seconds": 1, "output_limit_bytes": 4096,
+                          "android_sdk": {"root": "/fixture/sdk"}, "resource_lease": {"executable": "/fixture/provider"},
+                          "mobile_native": {"executable": "/fixture/native", "version": "4.4.1"}}
+                def execute(*args, **kwargs):
+                    self.assertNotEqual(failure, "unsupported_host")
+                    self.assertEqual(kwargs["device_environment"], inspect_env)
+                    wrapped = kwargs["_clean_transport"](("/fixture/native",))
+                    self.assertEqual((wrapped[0], wrapped[-1]), ("/usr/bin/sandbox-exec", "/fixture/native"))
+                    kwargs["before_effect"]()
+                    error = None if failure == "final_claim" else failure
+                    return native.NativeResult("completed" if error is None else "unknown",
+                                               "unknown", error)
+                output = io.StringIO()
+                try:
+                    with patch.dict(os.environ, RESOURCE_LEASE_ANDROID_RECEIPT=str(receipt),
+                                    RESOURCE_LEASE_ANDROID_COMMAND="b"*64,
+                                    RESOURCE_LEASE_ANDROID_UNSAFE_FD=str(write_fd)), patch.object(
+                        custody, "_clean_command_view", return_value=(identity, inspect_env)
+                    ), patch.object(custody, "_qualified_transport_host", return_value=failure != "unsupported_host"
+                    ), patch.object(facade, "load_bundle", return_value=bundle), patch.object(
+                        facade, "configuration", return_value=config
+                    ), patch.object(facade, "qualify_clean_pair", return_value={"configuration": config}, side_effect=(
+                        [{"configuration": config}, {"configuration": config}, facade.Error("lease_lost")]
+                        if failure == "final_claim" else None
+                    )), patch.object(
+                        facade, "clean_records_root", return_value=root / "records"
+                    ), patch.object(
+                        native, "execute_android_native", side_effect=execute
+                    ), patch.object(sys, "argv", ["android-tools", "--config", "/fixture", "device", "key",
+                                 "--arguments", json.dumps({"device_serial": identity[2], "key": "back"})]
+                    ), redirect_stdout(output):
+                        if failure == "unsupported_host":
+                            with self.assertRaisesRegex(facade.Error, "clean_transport_unqualified"):
+                                facade.main()
+                        else:
+                            self.assertEqual(facade.main(), int(failure is not None))
+                    if failure == "unsupported_host":
+                        with self.assertRaises(BlockingIOError):
+                            os.read(read_fd, 2)
+                        continue
+                    self.assertEqual(os.read(read_fd, 2), scope)
+                    result = json.loads(output.getvalue())
+                    self.assertNotIn("local_manifest", result)
+                    manifest = json.loads(next(root.rglob("manifest.json")).read_bytes())
+                    self.assertEqual(manifest["invocation_id"], result["invocation_id"])
+                    self.assertEqual(manifest["context"], {
+                        **dict(zip(("lease_id", "generation", "device_serial"), identity)),
+                        "custody": "task-clean-lease-v1",
+                    })
+                finally:
+                    os.close(write_fd)
+                    os.close(read_fd)
+
+    @unittest.skipUnless(os.getenv("KIT_TEST_MCP_DEVICES_BINARY"), "explicit offline binary fixture")
+    def test_pinned_android_key_fake_adb_process_group(self):
+        binary = Path(os.environ["KIT_TEST_MCP_DEVICES_BINARY"]).resolve(strict=True)
+        self.assertEqual(hashlib.sha256(binary.read_bytes()).hexdigest(),
+                         "52be7b89e46e68e84bfc657a9cb75288b2a0fb9a04d772e88249298efa4f3ac1")
+        native = facade.load_bundle()["android_tools_native"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "platform-tools"
+            tools.mkdir()
+            adb = tools / "adb"
+            adb.write_text(f"#!{sys.executable}\nimport os, sys, json, subprocess\n"
+                           "from pathlib import Path\n"
+                           "nested = subprocess.check_output([sys.executable, '-c', "
+                           "'import os; print(os.getpgrp())'])\n"
+                           "Path(os.environ['HOME'], 'seen').write_text(json.dumps("
+                           "[os.getppid(), os.getpgrp(), int(nested), sys.argv[1:]]))\n")
+            adb.chmod(0o700)
+            env = dict(PATH=str(tools), HOME=directory, ANDROID_HOME=directory,
+                       ANDROID_SDK_ROOT=directory, ADB_SERVER_SOCKET="tcp:127.0.0.1:49999")
+            result = native._run_process((str(binary), "key", "--platform", "android",
+                                          "--device", "emulator-5576", "back"),
+                                         timeout_s=5, output_limit_bytes=4096, env=env, cwd=root)
+            self.assertIsNone(result.error)
+            self.assertEqual(result.exit_code, 0)
+            parent, group, nested, args = json.loads((root / "seen").read_text())
+            self.assertEqual((parent, parent), (group, nested))
+            self.assertEqual(args[:2], ["-s", "emulator-5576"])
+
+    @unittest.skipUnless(os.getenv("KIT_TEST_MCP_DEVICES_BINARY"), "explicit offline binary fixture")
+    def test_clean_key_with_actual_binary_owned_inspector_and_fake_sdk(self):
+        binary = Path(os.environ["KIT_TEST_MCP_DEVICES_BINARY"]).resolve(strict=True)
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            adb = root / "platform-tools/adb"
+            adb.parent.mkdir()
+            serial = "emulator-5576"
+            endpoint = "tcp:127.0.0.1:49999"
+            receipt = root / "receipt"
+            receipt.write_text(json.dumps({"id": "a"*32}))
+            receipt.chmod(0o600)
+            result = {"id": "a"*32, "generation": 3, "state": "active", "cleanup_pending": False,
+                      "endpoint": {"adb_serial": serial, "adb_server_socket": endpoint}}
+            inspector = root / "inspector"
+            inspector.write_bytes(b"#!/usr/bin/env python3\n")
+            with zipfile.ZipFile(inspector, "a") as archive:
+                archive.writestr("__main__.py", "import json, os, sys\n"
+                                 f"assert sys.argv[1:] == {['android','inspect','--owned-command','--lease',str(receipt)]!r}\n"
+                                 "assert os.environ['RESOURCE_LEASE_ANDROID_COMMAND'] == 'b'*64\n"
+                                 f"print(json.dumps({result!r}))\n")
+                archive.writestr("resourcelease/__main__.py", "# fixture")
+                archive.writestr("resourcelease/android_cli.py", "# fixture")
+            inspector.chmod(0o700)
+            seen = root / "seen"
+            adb.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\n"
+                           f"assert sys.argv[1:3] == ['-s', {serial!r}]\n"
+                           f"assert os.environ['ADB_SERVER_SOCKET'] == {endpoint!r}\n"
+                           "assert not any(k.startswith('RESOURCE_LEASE_') for k in os.environ)\n"
+                           "print(' '.join(sys.argv[1:]), file=sys.stderr)\n"
+                           f"Path({str(seen)!r}).write_text('fake-adb')\n")
+            adb.chmod(0o700)
+            cfg = {"schema": "android-tools-clean-lease-v1", "records_directory": str(root / "records"),
+                   "source_root": str(root), "timeout_seconds": 5, "output_limit_bytes": 4096,
+                   "retention": {"max_bytes": 10485760, "max_age_seconds": 3600},
+                   "mobile_native": {"executable": str(binary), "version": "4.4.1", "sha256": digest(binary)},
+                   "resource_lease": {"executable": str(inspector), "sha256": digest(inspector),
+                                      "config": str(receipt), "config_sha256": digest(receipt)},
+                   "android_sdk": {"root": str(root), "adb_sha256": digest(adb)}}
+            config = root / "config.json"
+            config.write_text(json.dumps(cfg))
+            config.chmod(0o600)
+            read_fd, write_fd = os.pipe()
+            try:
+                os.set_blocking(read_fd, False)
+                env = dict(RESOURCE_LEASE_ANDROID_RECEIPT=str(receipt), RESOURCE_LEASE_ANDROID_COMMAND="b"*64,
+                           RESOURCE_LEASE_ANDROID_UNSAFE_FD=str(write_fd), ANDROID_SERIAL=serial,
+                           ANDROID_HOME=str(root), ANDROID_SDK_ROOT=str(root), ANDROID_ADB_SERVER_PORT="49999",
+                           ADB_SERVER_SOCKET=endpoint)
+                def qualify(_):
+                    facade.verify_clean_pins(cfg)
+                    return {"configuration": cfg}
+                with patch.object(facade, "qualify_clean_pair", side_effect=qualify), patch.object(
+                    facade, "clean_records_root", return_value=root / "records"
+                ), patch.dict(
+                    os.environ, env, clear=True
+                ), patch.object(sys, "argv", ["android-tools", "--config", str(config), "device", "key",
+                                             "--arguments", json.dumps({"device_serial": serial, "key": "back"})]
+                ), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(facade.main(), 0, output.getvalue())
+                self.assertEqual(os.read(read_fd, 8), b"BC")
+                self.assertEqual(seen.read_text(), "fake-adb")
+                marker = "synthetic-private-marker"
+                with patch.object(facade, "qualify_clean_pair", side_effect=qualify), patch.object(
+                    facade, "clean_records_root", return_value=root / "records"
+                ), patch.dict(
+                    os.environ, env, clear=True
+                ), patch.object(sys, "argv", ["android-tools", "--config", str(config), "device", "input",
+                                             "--arguments", json.dumps({"device_serial": serial, "text": marker})]
+                ), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(facade.main(), 0, output.getvalue())
+                self.assertEqual(os.read(read_fd, 8), b"BC")
+                self.assertEqual(set(json.loads(output.getvalue())), {"invocation_id","error","effect","transport"})
+                self.assertNotIn(marker, output.getvalue())
+                self.assertFalse(any(marker.encode() in path.read_bytes() for path in (root / "records").rglob("*")
+                                     if path.is_file()))
+            finally:
+                os.close(write_fd)
+                os.close(read_fd)
+
     def test_evidence_cli_passes_native_task_binding_from_private_file_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
