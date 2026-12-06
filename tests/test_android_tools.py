@@ -72,14 +72,24 @@ class BundleTests(unittest.TestCase):
             launcher = home / facade._CLEAN_INSTALLATION
             root = launcher.parent
             root.mkdir(parents=True, mode=0o700)
+            for directory in launcher.parents:
+                if directory == home:
+                    break
+                directory.chmod(0o700)
             launcher.write_bytes(SOURCE.read_bytes())
+            launcher.chmod(0o700)
             for name in facade.BUNDLE_HASHES:
-                (root / name).write_bytes(SOURCE.with_name(name).read_bytes())
+                module = root / name
+                module.write_bytes(SOURCE.with_name(name).read_bytes())
+                module.chmod(0o600)
             config = root / facade._CLEAN_CONFIG
             controller = home / "settings/.kent/scripts/workflow-android-lease"
             controller.parent.mkdir(parents=True)
             controller.write_text("fixture")
-            python = Path(sys.executable).resolve(strict=True)
+            controller.chmod(0o600)
+            python = home / "fixture-python"
+            python.write_text("fixture")
+            python.chmod(0o700)
             def pin(path):
                 return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             host_config = home / ".local/state/resource-lease/android-host/host.json"
@@ -103,7 +113,9 @@ class BundleTests(unittest.TestCase):
             raw = '{"text": "synthetic-only", "device_serial": "emulator-5576"}'
             with patch.object(facade, "__file__", str(launcher)), patch.object(
                 facade, "_clean_account_home", return_value=home
-            ), patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))), patch.object(
+            ), patch.object(sys, "executable", str(python)), patch.object(
+                facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))
+            ), patch.object(
                 facade, "verify_clean_pins"
             ), patch.object(
                 os, "execv", side_effect=SystemExit

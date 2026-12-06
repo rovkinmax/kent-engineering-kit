@@ -18,10 +18,7 @@
  MAX_NATIVE_OUTPUT = 1024 * 1024
 +NATIVE_READ_TIMEOUT = 30
  MAX_NATIVE_TASKS = 256
-@@ -325,12 +329,34 @@
- def native_read(arguments, workspace):
-     executable = shutil.which("kent")
-     if executable is None:
+@@ -328,9 +332,31 @@
          raise ValueError("Kent executable unavailable")
 -    with tempfile.TemporaryFile() as output:
 -        subprocess.run([executable, *arguments], cwd=workspace, stdout=output,
