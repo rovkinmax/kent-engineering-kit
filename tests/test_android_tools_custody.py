@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +23,61 @@ spec.loader.exec_module(api)
 
 
 class CustodyTests(unittest.TestCase):
+    def test_private_transport_policy(self):
+        for port in (5037, True, 0, 1023, 65536, "7777"):
+            with self.assertRaises(ValueError):
+                api.private_transport_argv(("/fixture",), port=port)
+        with patch.object(api, "_qualified_transport_host", return_value=True):
+            launcher, flag, policy, child = api.private_transport_argv(("/fixture",), port=7777)
+            self.assertEqual((launcher, flag, child), ("/usr/bin/sandbox-exec", "-p", "/fixture"))
+            self.assertEqual(policy, '(version 1)(allow default)(deny network*)(deny iokit-open)(deny mach-lookup)'
+                             '(allow network-outbound (remote tcp4 "localhost:7777"))')
+            with self.assertRaises(TypeError):
+                api.private_transport_argv(("/fixture",), port=7777, gradle=True)
+        with patch.object(api, "_qualified_transport_host", return_value=False), self.assertRaises(ValueError):
+            api.private_transport_argv(("/fixture",), port=7777)
+
+    def test_clean_zipapp_uses_facade_python_not_env_python(self):
+        archive = self.root / "lease"
+        archive.write_bytes(b"#!/usr/bin/env python3\n")
+        with zipfile.ZipFile(archive, "a") as output:
+            output.writestr("__main__.py", "import sys; print(sys.version_info[:2],sys.flags.isolated,sys.flags.no_site)")
+        archive.chmod(0o700)
+        args = api.clean_provider_argv(archive)
+        p = subprocess.run(args, cwd="/", env={"PATH": "/nonexistent"}, timeout=5,
+                           check=True, text=True, capture_output=True)
+        self.assertEqual(p.stdout.strip(), f"{sys.version_info[:2]} 1 1")
+        archive.write_bytes(f"#!{sys.executable}\nprint(123)\n".encode())
+        with self.assertRaisesRegex(api.Error, "clean_provider_interpreter_unqualified"):
+            api.clean_provider_argv(archive)
+        archive.write_bytes(b"#!/usr/bin/env python3\nprint(123)\n")
+        with self.assertRaisesRegex(api.Error, "clean_provider_interpreter_unqualified"):
+            api.clean_provider_argv(archive)
+
+    def test_clean_inspect_matches_exact_identity_and_filters_environment(self):
+        sdk = Path("/sdk")
+        receipt = self.run / "receipt.json"
+        serial = "emulator-5576"
+        socket = "tcp:127.0.0.1:49999"
+        env = dict(ANDROID_SERIAL=serial, ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk),
+                   ANDROID_ADB_SERVER_PORT="49999", ADB_SERVER_SOCKET=socket, JAVA_TOOL_OPTIONS="bad",
+                   RESOURCE_LEASE_ANDROID_COMMAND="b"*64, RESOURCE_LEASE_ANDROID_RECEIPT=str(receipt))
+        view = dict(id="a"*32, generation=1, state="active", cleanup_pending=False,
+                    endpoint=dict(adb_serial=serial, adb_server_socket=socket))
+        expected = (view["id"], 1, serial)
+        with patch.object(api, "clean_provider_argv", return_value=["/lease"]), patch.object(
+            api, "inspect_lease", return_value=view
+        ) as inspect:
+            clean = api.inspect_clean_command("/lease", receipt, expected, sdk, env)
+            self.assertEqual(clean["ADB_SERVER_SOCKET"], socket)
+            self.assertFalse(any(k in clean for k in ("RESOURCE_LEASE_ANDROID_COMMAND",
+                             "RESOURCE_LEASE_ANDROID_RECEIPT", "JAVA_TOOL_OPTIONS")))
+            self.assertIn("--owned-command", inspect.call_args.args[0])
+            for key, change in (("generation", 2), ("state", "releasing"), ("cleanup_pending", True)):
+                inspect.return_value = {**view, key: change}
+                with self.assertRaisesRegex(api.Error, "clean_command_mismatch"):
+                    api.inspect_clean_command("/lease", receipt, expected, sdk, env)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

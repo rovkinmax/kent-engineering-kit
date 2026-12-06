@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import pwd
+import plistlib
 import re
 import selectors
 import stat
@@ -27,6 +28,24 @@ import sys
 import time
 from typing import Any, Iterator, Mapping
 import uuid
+
+
+def _qualified_transport_host():
+    host = os.uname()
+    if (host.sysname, host.machine) != ("Darwin", "arm64"):
+        return False
+    with open("/System/Library/CoreServices/SystemVersion.plist", "rb") as stream:
+        return plistlib.load(stream).get("ProductBuildVersion") == "26A434"
+
+
+def private_transport_argv(argv, *, port: int):
+    if type(port) is not int or not 1024 <= port <= 65535 or port == 5037:
+        raise ValueError("invalid private transport")
+    if not _qualified_transport_host():
+        raise ValueError("unsupported private transport host")
+    policy = ('(version 1)(allow default)(deny network*)(deny iokit-open)(deny mach-lookup)'
+              f'(allow network-outbound (remote tcp4 "localhost:{port}"))')
+    return ("/usr/bin/sandbox-exec", "-p", policy, *argv)
 
 BUNDLE_PROTOCOL = 1
 CUSTODY_API_VERSION = 1
@@ -730,6 +749,109 @@ def _trusted_managed_path(path: Path, *, executable=False):
             raise Error("unsafe_managed_path")
     if executable and not os.access(path, os.X_OK):
         raise Error("unsafe_managed_path")
+
+
+def clean_provider_argv(executable):
+    """Use the already selected facade interpreter for the reviewed stdlib zipapp."""
+    executable = Path(executable)
+    with executable.open("rb") as source:
+        if (source.readline(512) != b"#!/usr/bin/env python3\n"
+                or source.read(4) != b"PK\x03\x04" or sys.version_info < (3, 11)):
+            raise Error("clean_provider_interpreter_unqualified")
+    python = Path(sys.executable).resolve(strict=True)
+    return [str(python), "-I", "-S", "-B", str(executable)]
+
+
+def _clean_command_view(executable, receipt, sdk, inherited):
+    """Return only the pinned private transport after owned-command readback."""
+    private(receipt)
+    proof = inherited.get("RESOURCE_LEASE_ANDROID_COMMAND", "")
+    if (not receipt.is_absolute() or receipt.resolve(strict=True) != receipt
+            or inherited.get("RESOURCE_LEASE_ANDROID_RECEIPT") != str(receipt)
+            or not re.fullmatch("[0-9a-f]{64}", proof)):
+        raise Error("clean_command_mismatch")
+    view = inspect_lease(
+        [*clean_provider_argv(executable), "android", "inspect", "--owned-command", "--lease", str(receipt)],
+        env={**_allocator_environment(_account_home()), "RESOURCE_LEASE_ANDROID_COMMAND": proof},
+        cwd="/",
+    )
+    endpoint = view.get("endpoint")
+    if not isinstance(endpoint, dict):
+        raise Error("clean_command_mismatch")
+    serial = endpoint.get("adb_serial")
+    socket = endpoint.get("adb_server_socket")
+    identity = (view.get("id"), view.get("generation"), serial)
+    port = re.fullmatch(r"tcp:127\.0\.0\.1:([1-9][0-9]{0,4})", str(socket))
+    if (view.get("state") != "active" or view.get("cleanup_pending") is not False
+            or type(identity[1]) is not int or identity[1] <= 0
+            or not re.fullmatch("[0-9a-f]{32}", str(identity[0]))
+            or not re.fullmatch(r"emulator-[0-9]+", str(serial))
+            or not port or not 1024 <= int(port[1]) <= 65535 or port[1] == "5037"
+            or inherited.get("ANDROID_SERIAL") != serial
+            or inherited.get("ANDROID_ADB_SERVER_PORT") != port[1]
+            or inherited.get("ADB_SERVER_SOCKET") != socket
+            or any(inherited.get(k) != str(sdk) for k in ("ANDROID_HOME", "ANDROID_SDK_ROOT"))
+            or os.pathsep in str(sdk)):
+        raise Error("clean_command_mismatch")
+    return identity, {"PATH": str(sdk / "platform-tools") + ":/usr/bin:/bin",
+            "ANDROID_SERIAL": serial, "ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk),
+            "ADB_SERVER_SOCKET": socket, "ANDROID_ADB_SERVER_PORT": port[1],
+            "ADB_USB": "0", "ADB_EMU": "0", "ADB_MDNS": "0", "ADB_REJECT_KILL_SERVER": "1"}
+
+
+def inspect_clean_command(executable, receipt, expected, sdk, inherited):
+    identity, env = _clean_command_view(executable, receipt, sdk, inherited)
+    if identity != expected:
+        raise Error("clean_command_mismatch")
+    return env
+
+
+class CleanCommand:
+    """One foreground invocation under the provider's already-claimed command."""
+
+    def __init__(self, config, serial, inherited):
+        self.executable = Path(config["resource_lease"]["executable"])
+        self.sdk = Path(config["android_sdk"]["root"])
+        self.receipt = Path(inherited["RESOURCE_LEASE_ANDROID_RECEIPT"])
+        self.inherited = dict(inherited)
+        token = inherited["RESOURCE_LEASE_ANDROID_UNSAFE_FD"]
+        if not re.fullmatch("[1-9][0-9]{0,8}", token):
+            raise Error("invalid_clean_scope")
+        self.fd = int(token)
+        if self.fd <= 2 or not stat.S_ISFIFO(os.fstat(self.fd).st_mode):
+            raise Error("invalid_clean_scope")
+        self.identity, self.environment = self._observe()
+        if self.identity[0] != read_private(self.receipt).get("id") or self.identity[2] != serial:
+            raise Error("clean_command_mismatch")
+        self.state = "ready"
+
+    def _observe(self):
+        return _clean_command_view(self.executable, self.receipt, self.sdk, self.inherited)
+
+    def check(self):
+        try:
+            if self.state == "lost" or self._observe() != (self.identity, self.environment):
+                raise Error("clean_command_mismatch")
+        except BaseException:
+            self.state = "lost"
+            raise
+        return dict(zip(("id", "generation", "device_serial"), self.identity))
+
+    def begin_remote_execution(self):
+        self.check()
+        if self.state != "ready" or os.write(self.fd, b"B") != 1:
+            raise Error("invalid_clean_scope")
+        self.state = "open"
+
+    def confirm_remote_stopped(self):
+        self.check()
+        if self.state != "open" or os.write(self.fd, b"C") != 1:
+            raise Error("invalid_clean_scope")
+        self.state = "closed"
+
+    def handoff_uncertain(self, reason_code):
+        # An incomplete B already fences this lease; do not append further bytes.
+        self.state = "lost"
 
 
 def _managed_client(launcher: Path, home: Path) -> Path:
