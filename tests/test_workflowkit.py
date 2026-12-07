@@ -5281,6 +5281,17 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             self.assertEqual(profile.project_memory.mode, "r2")
             self.assertFalse(memory_root.exists())
 
+            portable = ProjectProfile.from_toml(
+                root,
+                self.project_memory_profile_contents(memory_root).replace(
+                    f'root = "{memory_root}"\n', "",
+                ),
+                check_files=False,
+            )
+            self.assertIsNone(portable.project_memory.root)
+            self.assertEqual(portable.project_memory.mode, "r2")
+            self.assertEqual(portable.project_memory.project_uid, "project-a")
+
             contents = self.project_memory_profile_contents(memory_root).replace(
                 "[policies]\n",
                 '[policies]\ndelivery_reliability = "v1"\n',
@@ -5945,6 +5956,20 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 self.assertEqual(profile.release.adoption_mode, adoption_mode)
                 self.assertEqual(profile.release.builder_path, builder_path)
                 self.assertFalse(profile.package_publish_after_main())
+
+    def test_schema_four_topology_support_is_not_project_authorization(self) -> None:
+        profile = self.load_schema4_profile(
+            lambda contents: re.sub(
+                r'^project_name = "[^"]+"',
+                'project_name = "UnrelatedFixture"',
+                contents,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        )
+        self.assertEqual(profile.project_name, "UnrelatedFixture")
+        self.assertEqual(profile.release.topology_kind, "appsome-release-publication")
+        self.assertEqual(profile.release.adoption_mode, "managed-in-place")
 
     def test_schema_four_enforces_builder_rules(self) -> None:
         for topology_kind in (

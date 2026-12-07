@@ -202,7 +202,20 @@ def empty_store(memory):
             raise op.PlanValidationError("partial project namespace requires operator recovery") from None
 
 
-def build_plan(*, project, workflow, source_ref, kit_ref):
+def installation_memory(declaration, r2_root):
+    fields = {"project_key", "project_uid", "mode"}
+    require(isinstance(declaration, dict)
+            and set(declaration) in (fields, fields | {"root"})
+            and declaration["mode"] == "r2", "explicit R2 profile required")
+    if "root" in declaration:
+        require(r2_root is None, "--r2-root cannot override an inline root")
+        return declaration
+    require(isinstance(r2_root, str) and bool(r2_root),
+            "rootless R2 profile requires an explicit --r2-root")
+    return declaration | {"root": str(path(r2_root))}
+
+
+def build_plan(*, project, workflow, source_ref, kit_ref, r2_root=None):
     kent_root, kent = environment()
     primary = op._source_canonical_root(str(project), "installation primary checkout")
     require(op._git(primary, "rev-parse", "--show-toplevel") == str(primary),
@@ -226,10 +239,7 @@ def build_plan(*, project, workflow, source_ref, kit_ref):
         profile_path, label="primary profile", maximum=LIMIT, private=False,
     )[1]
     profile = op.tomllib.loads(profile_raw.decode("utf-8"))
-    memory = profile.get("project_memory")
-    require(isinstance(memory, dict) and set(memory) == {
-        "root", "project_key", "project_uid", "mode",
-    } and memory["mode"] == "r2", "explicit complete R2 profile required")
+    memory = installation_memory(profile.get("project_memory"), r2_root)
     require(profile.get("policies", {}).get("delivery_reliability") == "v1",
             "this first installer supports the existing delivery-reliability-v1 publication contract")
     root = path(memory["root"])
@@ -267,6 +277,7 @@ def build_plan(*, project, workflow, source_ref, kit_ref):
     return {
         "schema": SCHEMA, "project": str(primary), "workflow": workflow,
         "source_ref": source_ref, "kit_ref": kit_ref,
+        **({"r2_root": str(root)} if r2_root is not None else {}),
         "kent_path": str(kent), "kent_sha256": op.sha256_bytes(kent.read_bytes()),
         "native": native, "receipt": receipt, "binding": binding,
         "binding_path": str(binding_path),
@@ -301,7 +312,11 @@ def apply(plan, expected_sha256, confirmation):
     require(plan.get("schema") == SCHEMA, "unsupported installation plan")
 
     def refresh():
-        actual = build_plan(**{key: plan[key] for key in ("project", "workflow", "source_ref", "kit_ref")})
+        keys = ("project", "workflow", "source_ref", "kit_ref")
+        inputs = {key: plan[key] for key in keys}
+        if "r2_root" in plan:
+            inputs["r2_root"] = plan["r2_root"]
+        actual = build_plan(**inputs)
         require(actual == plan, "installation preconditions changed; prepare a new reviewed preview")
 
     refresh()  # No effects before revalidating the entire closed plan.
@@ -364,6 +379,7 @@ def main():
     preview = commands.add_parser("preview")
     for name in ("project", "workflow", "source-ref", "kit-ref"):
         preview.add_argument("--" + name, required=True)
+    preview.add_argument("--r2-root", help="explicit canonical root for a rootless R2 profile")
     commit = commands.add_parser("apply")
     commit.add_argument("--plan", required=True, type=Path)
     commit.add_argument("--expect-plan-sha256", required=True)
@@ -372,7 +388,8 @@ def main():
     try:
         if args.mode == "preview":
             result = build_plan(project=args.project, workflow=args.workflow,
-                                source_ref=args.source_ref, kit_ref=args.kit_ref)
+                                source_ref=args.source_ref, kit_ref=args.kit_ref,
+                                r2_root=args.r2_root)
         else:
             raw = read_private(path(args.plan))
             require(op.sha256_bytes(raw) == args.expect_plan_sha256, "installation plan bytes differ")

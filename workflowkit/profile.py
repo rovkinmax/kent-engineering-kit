@@ -132,7 +132,7 @@ class ReleaseProfile:
 
 @dataclass(frozen=True)
 class ProjectMemoryProfile:
-    root: str
+    root: str | None
     project_key: str
     project_uid: str
     mode: str
@@ -428,7 +428,7 @@ class ProjectProfile:
             key: self.command(key) for key in PROJECT_MEMORY_COMMANDS
         }
         has_memory_command = any(configured_memory_commands.values())
-        if self.project_memory is not None:
+        if self.project_memory is not None and self.project_memory.root is not None:
             memory_store = (
                 Path(self.project_memory.root)
                 / self.project_memory.project_key
@@ -1207,17 +1207,18 @@ def validate_release_adoption(release: ReleaseProfile) -> None:
 def project_memory_profile(raw: Any) -> ProjectMemoryProfile:
     if not isinstance(raw, dict):
         raise SpecError("project_memory must be a TOML table")
-    expected_fields = {"root", "project_key", "project_uid", "mode"}
+    expected_fields = {"project_key", "project_uid", "mode"}
     missing_fields = expected_fields - set(raw)
-    unknown_fields = set(raw) - expected_fields
+    unknown_fields = set(raw) - (expected_fields | {"root"})
     if missing_fields or unknown_fields:
         raise SpecError(
             "project_memory must declare exactly "
-            f"{sorted(expected_fields)}; missing={sorted(missing_fields)}, "
+            f"{sorted(expected_fields)} with optional root; missing={sorted(missing_fields)}, "
             f"unknown={sorted(unknown_fields)}"
         )
-    root = strict_identifier(raw, "root")
-    validate_absolute_memory_root(root)
+    root = strict_identifier(raw, "root") if "root" in raw else None
+    if root is not None:
+        validate_absolute_memory_root(root)
     project_key = strict_memory_key(raw, "project_key")
     project_uid = strict_memory_key(raw, "project_uid")
     mode = strict_identifier(raw, "mode")

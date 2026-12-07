@@ -1,6 +1,8 @@
 --- workflow-project-memory
 +++ workflow-project-memory
-@@ -10,13 +10,17 @@
+@@ -8,17 +8,21 @@
+ import os
+ from pathlib import Path
  import re
 +import selectors
  import shutil
@@ -18,7 +20,11 @@
  MAX_NATIVE_OUTPUT = 1024 * 1024
 +NATIVE_READ_TIMEOUT = 30
  MAX_NATIVE_TASKS = 256
-@@ -328,9 +332,31 @@
+ NATIVE_TASK_PAGE_LIMIT = 100
+ MAX_RECEIPT_BYTES = 1024 * 1024
+@@ -326,13 +330,35 @@
+     executable = shutil.which("kent")
+     if executable is None:
          raise ValueError("Kent executable unavailable")
 -    with tempfile.TemporaryFile() as output:
 -        subprocess.run([executable, *arguments], cwd=workspace, stdout=output,
@@ -57,12 +63,23 @@
 +                child.wait()
 +    raw = bytes(raw)
      return raw
-@@ -369,24 +395,37 @@
-             or ".." in Path(value).parts or str(Path(value)) != value):
-         raise ValueError("invalid absolute installation binding")
+ 
+ 
+@@ -371,35 +397,94 @@
      return Path(value)
-+
-+
+ 
+ 
+-def receipted_config(declaration, memory):
+-    """Resolve committed storage intent only against a verified receipt."""
+-    identity = {
+-        "mode": "r2",
+-        "project_key": memory["project_key"],
+-        "project_uid": memory["project_uid"],
+-    }
+-    effective = identity | {"root": memory["root"]}
+-    if declaration != identity and declaration != effective:
+-        raise ValueError("cutover memory configuration differs")
+-    return effective
 +def bound_profile(project_id, primary, workspace_id, binding_sha256,
 +                  expected_memory, *, core=None):
 +    source = Path(__file__).with_name("profile_source.py")
@@ -74,8 +91,8 @@
 +        project_id, primary, workspace_id, binding_sha256, expected_memory,
 +        reader=record_bytes, core=core,
 +    )
- 
- 
++
++
 +def with_settings_root(result):
 +    expected = PREADMISSION
 +    settings_root = (expected.get("settings_root")
@@ -89,6 +106,65 @@
 +    return result
 +
 +
++MCP_SERVER_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
++MCP_SERVER_PATH_MAX = 512
++
++
++def _mcp_server_path(value):
++    if (not isinstance(value, str) or not value or len(value) > MCP_SERVER_PATH_MAX
++            or "\\" in value or "\x00" in value or "\n" in value or "\r" in value):
++        raise ValueError("invalid project MCP server declaration")
++    relative = Path(value)
++    if (relative.is_absolute() or relative.as_posix() != value
++            or relative.parts[:3] != (".kent", "adapters", "mcp")
++            or any(part in ("", ".", "..") for part in relative.parts)):
++        raise ValueError("invalid project MCP server declaration")
++    return value
++
++
++def project_mcp_server_declarations(profile, project_key):
++    if not isinstance(profile, dict):
++        raise ValueError("invalid bound Settings profile")
++    mappings = profile.get("mcp_servers", {})
++    if not isinstance(mappings, dict) or len(mappings) > 32:
++        raise ValueError("invalid project MCP server table")
++    projected = {}
++    for name, value in mappings.items():
++        if not isinstance(name, str) or not MCP_SERVER_NAME_PATTERN.fullmatch(name):
++            raise ValueError("invalid project MCP server name")
++        projected[name] = _mcp_server_path(value)
++
++    adapters = profile.get("adapters", {})
++    if not isinstance(adapters, dict):
++        raise ValueError("invalid project adapter table")
++    # Temporary exact bridge for the retained Appsome profile; remove after
++    # its ignored effective Settings profile is migrated separately.
++    if project_key == "appsome" and "figma_api_server" in adapters:
++        legacy_path = _mcp_server_path(adapters["figma_api_server"])
++        explicit_path = projected.get("figma-api")
++        if explicit_path is not None and explicit_path != legacy_path:
++            raise ValueError("conflicting Figma MCP server declarations")
++        projected["figma-api"] = legacy_path
++    return projected
++
++
++def bound_mcp_server_declarations(core):
++    expected = PREADMISSION
++    if not isinstance(expected, dict) or expected.get("mode") != "r2":
++        raise ValueError("R2 source pre-admission unavailable")
++    receipt = expected.get("receipt")
++    if not isinstance(receipt, dict):
++        raise ValueError("R2 publication receipt unavailable")
++    profile = bound_profile(
++        expected["project_id"], Path(expected["primary_root"]),
++        expected["primary_workspace_id"], expected["binding_sha256"],
++        receipt["project_memory"], core=core,
++    )
++    return project_mcp_server_declarations(
++        profile["profile"], profile["config"]["project_key"],
++    )
+ 
+ 
  def installation_records(project_id, primary, primary_workspace_id=None):
 -    profile_path = primary / ".kent/workflow-profile.toml"
      binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
@@ -108,30 +184,16 @@
          raise ValueError("native R2 source binding unavailable")
  
      binding_raw = record_bytes(None, binding_path, private=True,
-@@ -403,13 +417,6 @@
-     if not isinstance(binding["profile_sha256"], str) or not SHA256_PATTERN.fullmatch(
-             binding["profile_sha256"]):
-         raise ValueError("invalid installed profile digest")
--    if not isinstance(config, dict) or set(config) != {
--            "root", "project_key", "project_uid", "mode"} or config["mode"] != "r2":
--        raise ValueError("installed R2 configuration incomplete")
--    absolute_binding(config["root"])
--    bootstrap_key(config["project_key"])
--    bootstrap_key(config["project_uid"])
--
-     receipt_path = absolute_binding(binding["receipt_path"])
-     kit_root = canonical_root(binding["kit_root"])
-     if (not isinstance(binding["receipt_sha256"], str)
-@@ -463,8 +470,6 @@
+@@ -469,8 +554,6 @@
          raise ValueError("published roots differ from installed bindings")
      memory = receipt["project_memory"]
      bootstrap_closed(memory, {"root", "project_key", "project_uid", "legacy_task_ids"})
--    if any(memory[name] != config[name] for name in ("root", "project_key", "project_uid")):
--        raise ValueError("cutover memory configuration differs")
+-    declaration = config
+-    config = receipted_config(declaration, memory)
      legacy = memory["legacy_task_ids"]
      if (not isinstance(legacy, list) or len(legacy) > MAX_SOURCE_FILES
              or any(not isinstance(item, str) for item in legacy)
-@@ -472,13 +477,20 @@
+@@ -478,14 +561,20 @@
          raise ValueError("invalid legacy task inventory")
      for task_id in legacy:
          bootstrap_key(task_id)
@@ -149,18 +211,17 @@
          "profile_sha256": binding["profile_sha256"], "receipt": receipt,
          "receipt_sha256": binding["receipt_sha256"], "kit_root": str(kit_root),
 -        "normalized_helpers": normalized_helpers, "config": config,
+-        "memory_declaration": declaration,
 +        "normalized_helpers": normalized_helpers, "config": profile["config"],
 +        "settings_root": profile["settings_root"],
 +        "enrollment_sha256": profile["enrollment_sha256"],
      }
  
  
-@@ -502,6 +514,34 @@
-     if native_project_id(primary) != project_id:
-         raise ValueError("native primary project mismatch")
+@@ -511,13 +600,41 @@
      return primary
-+
-+
+ 
+ 
 +def native_primary_workspace_id(project_id, primary, workspace):
 +    rows = []
 +    offset = 0
@@ -187,10 +248,11 @@
 +    if len(matches) != 1:
 +        raise ValueError("native primary workspace unresolved")
 +    return bootstrap_key(matches[0].get("workspace_id"))
- 
- 
++
++
  def native_current_session(task, session_id):
-@@ -510,7 +550,7 @@
+     return any(isinstance(item, dict) and item.get("session_id") == session_id
+                for field in ("current_nodes", "live_sessions")
                 for item in (task.get(field) if isinstance(task.get(field), list) else []))
  
  
@@ -199,7 +261,7 @@
      status = native_json([
          "worktree", "status", "--session", session_id, "--json",
      ], workspace)
-@@ -537,6 +577,8 @@
+@@ -544,6 +661,8 @@
          if (recorded_root != observed_root or recorded_root != workspace_root
                  or effective_workdir != recorded_root):
              raise ValueError("native worktree status conflicts")
@@ -208,7 +270,7 @@
          return None
      if not isinstance(target_worktree, dict) or not isinstance(reported_worktree, dict):
          raise ValueError("native worktree status incomplete")
-@@ -553,6 +595,8 @@
+@@ -560,6 +679,8 @@
      if effective_workdir != worktree_root:
          raise ValueError("native worktree status conflicts")
      if worktree_root != workspace:
@@ -217,14 +279,15 @@
          return None
      return worktree_name
  
-@@ -793,11 +837,15 @@
+@@ -800,12 +921,15 @@
          maximum=MAX_RECEIPT_BYTES)
      if hashlib.sha256(receipt_raw).hexdigest() != installation["receipt_sha256"]:
          raise ValueError("source receipt changed during admission")
 -    profile_raw = record_bytes(
 -        None, Path(installation["primary_root"]) / ".kent/workflow-profile.toml",
 -        private=False, maximum=MAX_NATIVE_OUTPUT)
--    if tomllib.loads(profile_raw.decode("utf-8")).get("project_memory") != installation["config"]:
+-    declaration = tomllib.loads(profile_raw.decode("utf-8")).get("project_memory")
+-    if declaration != installation["memory_declaration"]:
 -        raise ValueError("primary storage configuration changed during admission")
 +    current_profile = bound_profile(
 +        installation["project_id"], Path(installation["primary_root"]),
@@ -238,7 +301,7 @@
  
  
  def preflight_source_admission(interface, request):
-@@ -829,7 +877,10 @@
+@@ -837,7 +961,10 @@
              and request.get("native_context") is None):
          project_id = native_project_id(requested_workspace)
          primary = native_primary(project_id, requested_workspace, require_git=False)
@@ -250,7 +313,7 @@
          if installation["mode"] == "legacy" and requested_workspace == primary:
              return {
                  **installation, "interface": interface, "standalone": False,
-@@ -841,15 +892,25 @@
+@@ -849,15 +976,25 @@
      if standalone:
          if os.environ.get("KENT_TASK_ID"):
              raise ValueError("standalone binding conflicts with native task")
@@ -277,7 +340,7 @@
              "standalone_binding_sha256": hashlib.sha256(json.dumps(
                  request["standalone_binding"], ensure_ascii=False, sort_keys=True,
                  separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest(),
-@@ -859,7 +920,10 @@
+@@ -867,7 +1004,10 @@
      task, script, session_id = native_task_context(request, workspace, project_id)
      if task is None:
          primary = native_primary(project_id, workspace)
@@ -289,7 +352,7 @@
          if installation["mode"] == "legacy":
              return {
                  **installation, "interface": interface, "standalone": False,
-@@ -978,7 +1042,6 @@
+@@ -986,7 +1126,6 @@
          raise ValueError("native source pre-admission required")
      assert_preadmission(project_id, Path(expected["workspace"]), primary,
                          summary["id"], primary_workspace_id)
@@ -297,24 +360,23 @@
      binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
      if not os.path.lexists(binding_path):
          raise ValueError("native R2 installation binding unavailable")
-@@ -994,13 +1057,6 @@
+@@ -1002,10 +1141,6 @@
              or binding["profile_sha256"] != expected.get("profile_sha256")
              or binding["kit_root"] != expected.get("kit_root")):
          raise ValueError("native source binding differs from admission")
 -    profile_raw = record_bytes(core, profile_path, private=False)
 -    if len(profile_raw) > core.MAX_BYTES:
 -        raise ValueError("primary profile exceeds limit")
--    config = tomllib.loads(profile_raw.decode()).get("project_memory")
--    if (not isinstance(config, dict) or set(config) != {"root", "project_key", "project_uid", "mode"}
--            or config["mode"] != "r2" or config != expected["config"]):
--        raise ValueError("installed R2 configuration incomplete")
+-    declaration = tomllib.loads(profile_raw.decode()).get("project_memory")
      receipt_raw = record_bytes(core, Path(binding["receipt_path"]),
                                 maximum=MAX_RECEIPT_BYTES)
      if core._digest(receipt_raw) != binding["receipt_sha256"]:
-@@ -1027,6 +1083,15 @@
+@@ -1032,8 +1167,16 @@
      if not isinstance(memory, dict) or set(memory) != {
              "root", "project_key", "project_uid", "legacy_task_ids"}:
          raise ValueError("invalid cutover memory declaration")
+-    config = receipted_config(declaration, memory)
+-    if config != expected["config"] or declaration != expected["memory_declaration"]:
 +    profile = bound_profile(
 +        project_id, primary, primary_workspace_id, expected["binding_sha256"],
 +        memory, core=core,
@@ -324,10 +386,11 @@
 +            or profile["settings_root"] != expected["settings_root"]
 +            or profile["enrollment_sha256"] != expected["enrollment_sha256"]):
 +        raise ValueError("external storage configuration changed after admission")
-     if any(memory[key] != config[key] for key in ("root", "project_key", "project_uid")):
++    if any(memory[key] != config[key] for key in ("root", "project_key", "project_uid")):
          raise ValueError("cutover configuration differs")
      legacy = memory["legacy_task_ids"]
-@@ -1157,11 +1222,11 @@
+     if (not isinstance(legacy, list) or len(legacy) > 256
+@@ -1163,11 +1306,11 @@
      if graph.get("workflow_id") != workflow:
          raise ValueError("acceptance graph identity differs")
      def selector():
@@ -344,7 +407,7 @@
          if (not isinstance(command, str) or not command
                  or command.startswith("/") or "\\" in command or "\x00" in command
                  or any(part in ("", ".", "..") for part in command.split("/"))):
-@@ -1342,7 +1407,10 @@
+@@ -1348,7 +1491,11 @@
      store, task, locator = (resolve_standalone(core, request) if "standalone_binding" in request
                              else resolve_native(core, request))
      if operation == "resolve-mcp":
@@ -352,6 +415,7 @@
 +        result = {"mode": "r2" if store is not None else "legacy", "binding_ref": locator}
 +        if isinstance(PREADMISSION, dict) and PREADMISSION.get("mode") == "r2":
 +            result = with_settings_root(result)
++            result["settings_mcp_servers"] = bound_mcp_server_declarations(core)
 +        return result
      if store is None:
          raise ValueError("R2 operation unavailable for legacy task")
