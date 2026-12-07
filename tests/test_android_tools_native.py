@@ -128,25 +128,35 @@ class SelectorTapTests(unittest.TestCase):
         ):
             self.assertFalse(NATIVE._settle_group(Reaped(), time.monotonic()+.005, live_only=True))
 
-    def test_clean_pipe_requires_complete_frame_and_stage_window(self):
+    def test_clean_pipe_requires_complete_frame_and_target_window(self):
         marker = "ordinary-synthetic-field-text"
+        target_package = "org.example.target"
         node = _ui_node_xml("android.widget.EditText", text=marker, resource_id="id/email",
-                            extra_attribute='showing-hint="false"').replace("com.example", "com.osome.stage")
+                            extra_attribute='showing-hint="false"').replace("com.example", target_package)
         xml = _ui_xml(node).encode()
+        wrong_package = xml.replace(target_package.encode(), b"org.example.foreign")
+        mixed_node = node.replace(
+            "/>",
+            ">" + _ui_node_xml("android.view.View").replace("com.example", "org.example.foreign")
+            + "</node>",
+        )
+        mixed_package = _ui_xml(mixed_node).encode()
         end = b"UI hierchary dumped to: /proc/self/fd/1\n"
         for raw, error, field_state in (
             (xml + end, None, "prefilled"), (xml.replace(b'showing-hint="false"', b"") + end, None, "unknown"),
             (xml, "drain_unknown", None), (end, "drain_unknown", None),
             (xml + xml + end, "drain_unknown", None), (xml + end + b"noise", "drain_unknown", None),
             (_ui_xml(node + node).encode() + end, "drain_unknown", None),
-            (xml.replace(b"com.osome.stage", b"other") + end, "assertion_failed", None),
+            (wrong_package + end, "assertion_failed", None),
+            (mixed_package + end, "assertion_failed", None),
         ):
             with self.subTest(error=error, field_state=field_state), patch.object(
                 NATIVE, "_run_process", return_value=NATIVE._ProcessOutput(raw, 0)
             ):
                 result = NATIVE.execute_clean_native("mobile-native", "device.assert-visible",
-                    {"device_serial": "emulator-5554", "resource_id": "id/email"}, adb=Path("/fake/adb"),
-                    before_effect=lambda: None, device_environment={}, clean_transport=tuple)
+                    {"device_serial": "emulator-5554", "resource_id": "id/email"},
+                    target_package=target_package, adb=Path("/fake/adb"), before_effect=lambda: None,
+                    device_environment={}, clean_transport=tuple)
                 self.assertEqual(result.error, error)
                 self.assertNotIn(marker, repr(result))
                 self.assertNotIn("id/email", repr(result))
@@ -159,8 +169,14 @@ class SelectorTapTests(unittest.TestCase):
                               ("tap", {"text": "label", "text_match": "contains"})):
             with self.assertRaises(ValueError), patch.object(NATIVE, "_run_process", side_effect=AssertionError):
                 NATIVE.execute_clean_native("mobile-native", "device."+action,
-                    {"device_serial": "emulator-5554", **extra}, adb=Path("/fake/adb"),
+                    {"device_serial": "emulator-5554", **extra}, target_package="com.osome.stage",
+                    adb=Path("/fake/adb"),
                     before_effect=lambda: None, device_environment={}, clean_transport=tuple)
+        with self.assertRaisesRegex(ValueError, "invalid_target_package"):
+            NATIVE.execute_clean_native("mobile-native", "device.assert-visible",
+                {"device_serial": "emulator-5554", "resource_id": "id/email"},
+                target_package="not-a-package", adb=Path("/fake/adb"), before_effect=lambda: None,
+                device_environment={}, clean_transport=tuple)
         p = NATIVE._run_process((sys.executable, "-c", "import sys;print('synthetic',file=sys.stderr)"),
                                 timeout_s=3, output_limit_bytes=4096, reject_stderr=True)
         self.assertEqual((p.error, p.stdout), ("invalid_provider_output", b""))
@@ -169,8 +185,9 @@ class SelectorTapTests(unittest.TestCase):
         self.assertEqual((p.error, p.stdout), (None, b""))
 
     def test_clean_pipe_never_uses_file_dump_or_returns_node(self):
+        target_package = "org.example.target"
         xml = _ui_xml(_ui_node_xml("android.widget.Button", resource_id="login_button",
-                                   clickable=True)).replace("com.example", "com.osome.stage").encode()
+                                   clickable=True)).replace("com.example", target_package).encode()
         events = []
         def process(argv, **kwargs):
             self.assertIs(kwargs["clean_transport"], tuple)
@@ -184,6 +201,7 @@ class SelectorTapTests(unittest.TestCase):
         with patch.object(NATIVE, "_run_process", side_effect=process):
             result = NATIVE.execute_clean_native("mobile-native", "device.tap",
                 {"device_serial": "emulator-5554", "resource_id": "login_button"},
+                target_package=target_package,
                 executable=Path(sys.executable), expected_version=VERSION,
                 before_effect=lambda: events.append("check"), device_environment={},
                 adb=Path("/fixture/adb"), clean_transport=tuple)

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -20,13 +21,14 @@ PROTOCOL = 1
 CLEAN_CUSTODY = "task-clean-lease-v1"
 # Exact source bundle: verify and execute the same bytes before any dispatch.
 BUNDLE_HASHES = {
-    "android_tools_native.py": "14bd59b048f26485856ad28a12334e5e855c89c434cb4365da0acce224cef14c",
+    "android_tools_native.py": "6f74af096efe5512c7b2ec0d55e836ddfdb0a101669fc4c2468bea11b2f225fd",
     "android_tools_evidence.py": "0d5939f74a65343d3df45a18ca01aa3126e64facdfb47bd61691d2ed8fecf2ce",
     "android_tools_custody.py": "66390716abd1a32a31f2088e9116ae2ec36d501eee7848cc1ee909d5bf07e40b",
 }
 LIMIT = 262144
 MAX_BUNDLE_FILE_BYTES = 1048576
 MAX_QUALIFICATION_BYTES = 65536
+_ANDROID_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
 BUNDLE_CONTRACTS = {
     "custody_api": 1,
     "custody_marker": 1,
@@ -220,7 +222,7 @@ def configuration(path, *, docs_only=False):
 
 
 def clean_records_root(config, *, validate_only=False):
-    """Resolve the one account-owned clean records directory without creating it."""
+    """Resolve the configured account-owned clean records directory without creating it."""
     if (type(validate_only) is not bool or not isinstance(config, dict)
             or config.get("schema") != "android-tools-clean-lease-v1"):
         raise Error("clean_records_root_invalid")
@@ -235,26 +237,27 @@ def clean_records_root(config, *, validate_only=False):
         raise Error("clean_records_root_unavailable") from None
     if not home.is_absolute() or not home.is_dir():
         raise Error("clean_records_root_unavailable")
-    expected = home / ".local/state/appsome-android-task-evidence"
+    records_root_text = config.get("records_directory")
+    if not isinstance(records_root_text, str):
+        raise Error("clean_records_root_invalid")
+    records_root = Path(records_root_text)
     legacy = home / ".local/state/android-tools"
-    configured = config.get("records_directory")
     try:
-        configured_path = Path(configured)
-        canonical_expected = expected.resolve(strict=False)
+        canonical_records_root = records_root.resolve(strict=False)
         canonical_legacy = legacy.resolve(strict=False)
-    except (OSError, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         raise Error("clean_records_root_invalid") from None
-    if (not isinstance(configured, str) or configured != str(expected)
-            or configured_path != expected or ".." in configured_path.parts
-            or canonical_expected != expected
-            or canonical_legacy == expected
-            or canonical_expected.is_relative_to(canonical_legacy)
-            or canonical_legacy.is_relative_to(canonical_expected)):
+    if (records_root_text != str(records_root) or not records_root.is_absolute()
+            or records_root == home or not records_root.is_relative_to(home)
+            or ".." in records_root.parts or canonical_records_root != records_root
+            or canonical_records_root == canonical_legacy
+            or canonical_records_root.is_relative_to(canonical_legacy)
+            or canonical_legacy.is_relative_to(canonical_records_root)):
         raise Error("clean_records_root_invalid")
 
     current = home
     exists = True
-    for part in expected.relative_to(home).parts:
+    for part in records_root.relative_to(home).parts:
         current /= part
         try:
             info = current.lstat()
@@ -265,13 +268,85 @@ def clean_records_root(config, *, validate_only=False):
             raise Error("clean_records_root_invalid") from None
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise Error("clean_records_root_invalid")
-        if current == expected and (
+        if current == records_root and (
             info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_mode & 0o7000
         ):
             raise Error("clean_records_root_invalid")
     if validate_only and not exists:
         raise Error("clean_records_root_missing")
-    return expected
+    return records_root
+
+
+def clean_records_store_root(config, owner_fingerprint, *, create=False, validate_only=False):
+    """Resolve the private evidence namespace for this exact qualified clean configuration."""
+    if (type(create) is not bool or type(validate_only) is not bool
+            or not isinstance(config, dict)
+            or config.get("schema") != "android-tools-clean-lease-v1"
+            or not isinstance(owner_fingerprint, str)
+            or re.fullmatch(r"[0-9a-f]{64}", owner_fingerprint) is None):
+        raise Error("clean_records_namespace_invalid")
+    validate_clean_candidate(config)
+    fingerprint = hashlib.sha256(json.dumps(
+        config, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    if fingerprint != owner_fingerprint:
+        raise Error("clean_records_owner_mismatch")
+
+    records_root = clean_records_root(config)
+    owners_root = records_root / "owners"
+    namespace = owners_root / owner_fingerprint
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+        parts = records_root.parent.relative_to(home).parts
+    except (KeyError, OSError, RuntimeError, ValueError):
+        raise Error("clean_records_namespace_unavailable") from None
+    for index in range(len(parts) + 1):
+        ancestor = home.joinpath(*parts[:index])
+        try:
+            ancestor_info = ancestor.lstat()
+        except FileNotFoundError:
+            if validate_only:
+                raise Error("clean_records_namespace_missing") from None
+            if create:
+                raise Error("clean_records_namespace_unavailable") from None
+            return namespace
+        except OSError:
+            raise Error("clean_records_namespace_unavailable") from None
+        if (stat.S_ISLNK(ancestor_info.st_mode) or not stat.S_ISDIR(ancestor_info.st_mode)
+                or ancestor_info.st_uid != os.getuid() or ancestor_info.st_mode & 0o7022):
+            raise Error("clean_records_namespace_unsafe")
+
+    if create:
+        try:
+            records_root.lstat()
+        except FileNotFoundError:
+            try:
+                records_root.mkdir(mode=0o700)
+            except (KeyError, OSError, RuntimeError, ValueError):
+                raise Error("clean_records_namespace_unavailable") from None
+        except OSError:
+            raise Error("clean_records_namespace_unavailable") from None
+        records_root = clean_records_root(config)
+
+    for directory in (records_root, owners_root, namespace):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            if validate_only:
+                raise Error("clean_records_namespace_missing") from None
+            if not create:
+                return namespace
+            try:
+                directory.mkdir(mode=0o700)
+                info = directory.lstat()
+            except OSError:
+                raise Error("clean_records_namespace_unavailable") from None
+        except OSError:
+            raise Error("clean_records_namespace_unavailable") from None
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_mode & 0o7000):
+            raise Error("clean_records_namespace_unsafe")
+    return namespace
 
 
 def clean_evidence_export(request):
@@ -305,7 +380,12 @@ def clean_evidence_export(request):
         config = configuration(config_path)
         if config.get("schema") != "android-tools-clean-lease-v1":
             raise Error("clean_export_request_invalid")
-        records_root = clean_records_root(config, validate_only=True)
+        pair = qualify_clean_pair(config_path)
+        if pair["configuration"] != config:
+            raise Error("clean_pair_mismatch")
+        records_root = clean_records_store_root(
+            config, pair["owner"]["fingerprint"], validate_only=True,
+        )
         evidence = load_bundle()["android_tools_evidence"]
         handle = evidence.open_run(records_root, request["invocation_id"])
         result = evidence.export_clean_run(
@@ -339,7 +419,7 @@ def validate_clean_candidate(value):
         "retention": {"max_bytes", "max_age_seconds"},
     }
     if (set(value) != set(fields) | {"schema", "timeout_seconds", "output_limit_bytes",
-                                     "source_root", "records_directory"}
+                                     "source_root", "records_directory", "target_package"}
             or value["schema"] != "android-tools-clean-lease-v1"
             or any(not isinstance(value[k], dict) or set(value[k]) != keys
                    for k, keys in fields.items())):
@@ -360,7 +440,9 @@ def validate_clean_candidate(value):
             or type(value["retention"]["max_bytes"]) is not int
             or not 1048576 <= value["retention"]["max_bytes"] <= 10000000000
             or type(value["retention"]["max_age_seconds"]) is not int
-            or not 60 <= value["retention"]["max_age_seconds"] <= 31536000):
+            or not 60 <= value["retention"]["max_age_seconds"] <= 31536000
+            or not isinstance(value["target_package"], str)
+            or not _ANDROID_PACKAGE.fullmatch(value["target_package"])):
         raise Error("invalid_clean_configuration")
 
 
@@ -825,8 +907,13 @@ def main():
             raise Error("clean_transport_unqualified") from None
         dispatch_options["adb"] = Path(config["android_sdk"]["root"]) / "platform-tools/adb"
         dispatch_options["clean_transport"] = lambda argv: (*prefix, *argv)
+        dispatch_options["target_package"] = config["target_package"]
 
     try:
+        if clean:
+            records_root = clean_records_store_root(
+                config, clean_pair["owner"]["fingerprint"], create=True,
+            )
         reservation = evidence.reservation_for_operation(
             operation, config["output_limit_bytes"],
         )
