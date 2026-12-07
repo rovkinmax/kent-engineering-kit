@@ -313,9 +313,12 @@ def validate_clean_action(operation, arguments):
 
 
 def execute_clean_native(provider_id, operation, arguments, *, adb, before_effect,
-                         device_environment, clean_transport, timeout_s=30, output_limit_bytes=1048576, **options):
+                         device_environment, clean_transport, target_package,
+                         timeout_s=30, output_limit_bytes=1048576, **options):
     """Only scoped selector observations may access hierarchy bytes, transiently."""
     validate_clean_action(operation, arguments)
+    if not isinstance(target_package, str) or not _PACKAGE.fullmatch(target_package):
+        raise _InputError("invalid_target_package")
     if provider_id != "mobile-native" or before_effect is None or device_environment is None or not callable(clean_transport):
         return _not_started("lease_lost")
     selector = (operation.startswith("device.assert-") or operation == "device.tap"
@@ -339,7 +342,7 @@ def execute_clean_native(provider_id, operation, arguments, *, adb, before_effec
             nodes, redacted = _validate_native_ui_xml(body, limit, clean=True)
         except _InputError:
             return NativeResult("unknown", "not_dispatched", "drain_unknown")
-        if not nodes or any(n["package"] != "com.osome.stage" for n in nodes):
+        if not nodes or any(n["package"] != target_package for n in nodes):
             return NativeResult("completed", "not_dispatched", "assertion_failed")
         field, value = _selector(arguments)
         matches = [n for n in nodes if (n.get(field) == value if field == "resource_id" else

@@ -11,7 +11,9 @@ import runpy
 import socket
 import subprocess
 import sys
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from unittest.mock import Mock
 from types import SimpleNamespace
@@ -96,7 +98,7 @@ class BundleTests(unittest.TestCase):
             host_config.parent.mkdir(parents=True)
             host_config.write_text(json.dumps({"sdk": str(home / "sdk")}))
             host_config.chmod(0o600)
-            value = dict(schema="android-tools-clean-lease-v1",
+            value = dict(schema="android-tools-clean-lease-v1", target_package="com.osome.stage",
                          records_directory=str(home / ".local/state/appsome-android-task-evidence"),
                          source_root=str(home), timeout_seconds=10, output_limit_bytes=4096,
                          retention=dict(max_age_seconds=60, max_bytes=1048576),
@@ -235,7 +237,8 @@ class BundleTests(unittest.TestCase):
             with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
                 facade.main()
         d = "a" * 64
-        value = dict(schema="android-tools-clean-lease-v1", records_directory="/records",
+        value = dict(schema="android-tools-clean-lease-v1", target_package="com.osome.stage",
+                     records_directory="/records",
                      source_root="/source", timeout_seconds=10, output_limit_bytes=4096,
                      retention=dict(max_age_seconds=60, max_bytes=1048576),
                      mobile_native=dict(version="4.4.1", executable="/native", sha256=d),
@@ -246,7 +249,7 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(facade.Error, "clean_pair_mismatch"):
             facade.qualify_clean_pair(Path("/unselected"))
         for changes in ({"lease": {}}, {"timeout_seconds": True}, {"android_sdk": {"root": "/sdk"}},
-                        {"source_root": "relative"}):
+                        {"source_root": "relative"}, {"target_package": "not-a-package"}):
             with self.assertRaisesRegex(facade.Error, "invalid_clean_configuration"):
                 facade.validate_clean_candidate({**value, **changes})
 
@@ -260,6 +263,7 @@ class BundleTests(unittest.TestCase):
             "--interface", "workflow",
         ]), patch.object(facade, "configuration", return_value={
             "schema": "android-tools-clean-lease-v1", "records_directory": "/fixture/clean",
+            "target_package": "com.osome.stage",
             "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
         }), patch.object(facade, "load_bundle", return_value={
             "android_tools_evidence": evidence,
@@ -271,6 +275,7 @@ class BundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve()
             root = home / ".local/state/appsome-android-task-evidence"
+            custom_root = home / ".local/state/other-project-task-evidence"
             config = {
                 "schema": "android-tools-clean-lease-v1",
                 "records_directory": str(root),
@@ -278,15 +283,25 @@ class BundleTests(unittest.TestCase):
             account = SimpleNamespace(pw_dir=str(home))
             with patch.object(facade.pwd, "getpwuid", return_value=account):
                 self.assertEqual(facade.clean_records_root(config), root)
+                custom_config = dict(config, records_directory=str(custom_root))
+                self.assertEqual(facade.clean_records_root(custom_config), custom_root)
                 self.assertFalse(root.exists())
+                self.assertFalse(custom_root.exists())
                 with self.assertRaisesRegex(facade.Error, "clean_records_root_missing"):
                     facade.clean_records_root(config, validate_only=True)
-                root.parent.mkdir(parents=True)
+                custom_root.mkdir(parents=True, mode=0o700)
+                self.assertEqual(
+                    facade.clean_records_root(custom_config, validate_only=True), custom_root,
+                )
+                root.parent.mkdir(parents=True, exist_ok=True)
                 root.mkdir(mode=0o700)
                 self.assertEqual(
                     facade.clean_records_root(config, validate_only=True), root,
                 )
                 invalid = dict(config, records_directory=str(home / ".local/state/android-tools"))
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(invalid)
+                invalid = dict(config, records_directory=str(home.parent / "outside-clean-records"))
                 with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
                     facade.clean_records_root(invalid)
                 root.chmod(0o750)
@@ -303,6 +318,222 @@ class BundleTests(unittest.TestCase):
                 root.symlink_to(moved, target_is_directory=True)
                 with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
                     facade.clean_records_root(config, validate_only=True)
+                redirect_target = home / "redirect-target"
+                redirect_target.mkdir()
+                redirect = root.parent / "redirect"
+                redirect.symlink_to(redirect_target, target_is_directory=True)
+                invalid = dict(config, records_directory=str(redirect / "redirected-records"))
+                with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
+                    facade.clean_records_root(invalid)
+
+    @staticmethod
+    def _clean_records_fixture(home, records_root, owner):
+        config = {
+            "schema": "android-tools-clean-lease-v1",
+            "source_root": str(home / f"project-{owner}"),
+            "records_directory": str(records_root),
+            "target_package": "com.osome.stage",
+            "timeout_seconds": 10,
+            "output_limit_bytes": 4096,
+            "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
+            "mobile_native": {
+                "version": "4.4.1", "executable": "/native", "sha256": "a" * 64,
+            },
+            "resource_lease": {
+                "executable": "/lease", "sha256": "b" * 64,
+                "config": "/host.json", "config_sha256": "c" * 64,
+            },
+            "android_sdk": {"root": "/sdk", "adb_sha256": "d" * 64},
+        }
+        fingerprint = hashlib.sha256(json.dumps(
+            config, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        return config, fingerprint
+
+    def test_concurrent_first_clean_record_directories_accept_safe_winner(self):
+        for owners in (("A", "B"), ("A", "A")):
+            with self.subTest(owners=owners), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary).resolve()
+                root = home / "records"
+                owners_root = root / "owners"
+                inputs = [self._clean_records_fixture(home, root, owner) for owner in owners]
+                expected = [owners_root / fingerprint for _, fingerprint in inputs]
+                contended = {root, owners_root}
+                if expected[0] == expected[1]:
+                    contended.add(expected[0])
+                rendezvous = threading.Barrier(2, timeout=5)
+                mkdir = Path.mkdir
+
+                def racing_mkdir(directory, *args, **kwargs):
+                    if directory in contended:
+                        rendezvous.wait()
+                    return mkdir(directory, *args, **kwargs)
+
+                with (
+                    patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(Path, "mkdir", racing_mkdir),
+                    ThreadPoolExecutor(max_workers=2) as executor,
+                ):
+                    futures = [
+                        executor.submit(facade.clean_records_store_root, *values, create=True)
+                        for values in inputs
+                    ]
+                    self.assertEqual([future.result(timeout=20) for future in futures], expected)
+                    self.assertEqual([
+                        facade.clean_records_store_root(*values, validate_only=True) for values in inputs
+                    ], expected)
+
+    def test_first_clean_record_mkdir_rechecks_unsafe_winner_at_each_level(self):
+        for depth, kind in ((0, "symlink"), (1, "public"), (2, "file")):
+            with self.subTest(depth=depth, kind=kind), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary).resolve()
+                root = home / "records"
+                values = self._clean_records_fixture(home, root, "A")
+                directories = (root, root / "owners", root / "owners" / values[1])
+                for directory in directories[:depth]:
+                    directory.mkdir(mode=0o700)
+                redirected = home / "redirected"
+                redirected.mkdir(mode=0o700)
+                winner = directories[depth]
+                mkdir = Path.mkdir
+
+                def competing_mkdir(directory, *args, **kwargs):
+                    if directory == winner:
+                        if kind == "symlink":
+                            directory.symlink_to(redirected, target_is_directory=True)
+                        elif kind == "public":
+                            mkdir(directory, mode=0o755)
+                            directory.chmod(0o755)
+                        else:
+                            directory.touch()
+                    return mkdir(directory, *args, **kwargs)
+
+                with (
+                    patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(Path, "mkdir", competing_mkdir),
+                    self.assertRaisesRegex(facade.Error, "clean_records_namespace_unsafe"),
+                ):
+                    facade.clean_records_store_root(*values, create=True)
+                self.assertEqual(list(redirected.iterdir()), [])
+                self.assertTrue(all(not os.path.lexists(path) for path in directories[depth + 1:]))
+
+    def test_clean_records_namespaces_isolate_configured_owners_before_retention(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            explicit_root = home / "shared-private-records"
+            configs, fingerprints = zip(
+                *(self._clean_records_fixture(home, explicit_root, owner) for owner in ("A", "B")),
+                strict=True,
+            )
+            with patch.object(
+                facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home)),
+            ):
+                stores = [
+                    facade.clean_records_store_root(config, fingerprint)
+                    for config, fingerprint in zip(configs, fingerprints, strict=True)
+                ]
+                self.assertEqual(facade.clean_records_root(configs[0]), explicit_root)
+                self.assertEqual(facade.clean_records_root(configs[1]), explicit_root)
+                self.assertNotEqual(stores[0], stores[1])
+                self.assertTrue(stores[0].is_relative_to(explicit_root))
+                self.assertTrue(stores[1].is_relative_to(explicit_root))
+                self.assertFalse(explicit_root.exists())
+                with self.assertRaisesRegex(facade.Error, "clean_records_namespace_missing"):
+                    facade.clean_records_store_root(
+                        configs[0], fingerprints[0], validate_only=True,
+                    )
+                with self.assertRaisesRegex(facade.Error, "clean_records_owner_mismatch"):
+                    facade.clean_records_store_root(configs[1], fingerprints[0], create=True)
+                self.assertFalse(explicit_root.exists())
+
+                stores = [
+                    facade.clean_records_store_root(config, fingerprint, create=True)
+                    for config, fingerprint in zip(configs, fingerprints, strict=True)
+                ]
+                self.assertEqual(stores[0].parent, explicit_root / "owners")
+                self.assertEqual(stores[0].name, fingerprints[0])
+                self.assertEqual(stores[1].name, fingerprints[1])
+                self.assertEqual(
+                    facade.clean_records_store_root(
+                        configs[0], fingerprints[0], validate_only=True,
+                    ),
+                    stores[0],
+                )
+                self.assertEqual(
+                    facade.clean_records_store_root(
+                        configs[1], fingerprints[1], validate_only=True,
+                    ),
+                    stores[1],
+                )
+                redirect = home / "namespace-redirect"
+                redirect.mkdir(mode=0o700)
+                stores[0].rmdir()
+                stores[0].symlink_to(redirect, target_is_directory=True)
+                with self.assertRaisesRegex(facade.Error, "clean_records_namespace_unsafe"):
+                    facade.clean_records_store_root(
+                        configs[0], fingerprints[0], validate_only=True,
+                    )
+                stores[0].unlink()
+                stores[0].mkdir(mode=0o700)
+
+            evidence_module = facade.load_bundle()["android_tools_evidence"]
+            native_module = facade.load_bundle()["android_tools_native"]
+            now = 1_800_000_000_000_000_000
+            time_module = evidence_module.time
+
+            with patch.object(time_module, "time_ns", return_value=now):
+                legacy = evidence_module.begin_run(
+                    explicit_root, "device.key", "mobile-native", {
+                        "lease_id": "legacy", "generation": 1,
+                        "device_serial": "emulator-5558", "custody": "task-clean-lease-v1",
+                    }, max_age_seconds=60,
+                )
+                evidence_module.finish_run(
+                    legacy, native_module.NativeResult("completed", "unknown"),
+                )
+                evidence_module.release_run(legacy)
+
+            def context(owner):
+                serial = "emulator-5554" if owner == "A" else "emulator-5556"
+                return {
+                    "lease_id": f"lease-{owner}", "generation": 1,
+                    "device_serial": serial, "custody": "task-clean-lease-v1",
+                }
+
+            with patch.object(time_module, "time_ns", return_value=now):
+                original = evidence_module.begin_run(
+                    stores[0], "device.key", "mobile-native", context("A"),
+                    max_age_seconds=60,
+                )
+                evidence_module.finish_run(
+                    original, native_module.NativeResult("completed", "unknown"),
+                )
+                evidence_module.release_run(original)
+
+            reads = []
+            read_started = evidence_module._read_started
+
+            def trace_started(path, invocation_id):
+                reads.append(Path(path))
+                return read_started(path, invocation_id)
+
+            device_actions = []
+            with patch.object(
+                time_module, "time_ns", return_value=now + 61_000_000_000,
+            ), patch.dict(
+                evidence_module.__dict__, {"_read_started": trace_started},
+            ):
+                admitted = evidence_module.begin_run(
+                    stores[1], "device.key", "mobile-native", context("B"),
+                    max_age_seconds=60,
+                )
+                evidence_module.release_run(admitted)
+
+            self.assertNotIn(original.run_directory, reads)
+            self.assertNotIn(legacy.run_directory, reads)
+            self.assertTrue(original.run_directory.exists())
+            self.assertTrue(legacy.run_directory.exists())
+            self.assertEqual(device_actions, [])
 
     def test_internal_clean_export_entry_is_closed_and_returns_only_verified_receipt(self):
         runpy_entry = runpy.run_path(str(SOURCE))
@@ -335,10 +566,15 @@ class BundleTests(unittest.TestCase):
             candidate = {
                 "schema": "android-tools-clean-lease-v1",
                 "records_directory": str(root / "records"),
+                "target_package": "com.osome.stage",
                 "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
             }
+            fingerprint = "d" * 64
+            pair = {"configuration": candidate, "owner": {"fingerprint": fingerprint}}
             with patch.object(facade, "configuration", return_value=candidate), patch.object(
-                facade, "clean_records_root", return_value=root / "records",
+                facade, "qualify_clean_pair", return_value=pair,
+            ), patch.object(
+                facade, "clean_records_store_root", return_value=root / "records/owners" / fingerprint,
             ) as validate_root, patch.object(facade, "load_bundle", return_value={
                 "android_tools_evidence": evidence,
             }):
@@ -351,7 +587,7 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(set(result), {
                 "invocation_id", "manifest_sha256", "attachment_sha256",
             })
-            validate_root.assert_called_once_with(candidate, validate_only=True)
+            validate_root.assert_called_once_with(candidate, fingerprint, validate_only=True)
             evidence.export_clean_run.assert_called_once_with(
                 handle, binding, helper=helper, manifest_sha256="a" * 64,
                 attachment_sha256=None, max_bytes=1048576, max_age_seconds=60,
@@ -377,7 +613,8 @@ class BundleTests(unittest.TestCase):
                 os.set_blocking(read_fd, False)
                 inspect_env = {"ANDROID_SERIAL": identity[2], "ANDROID_ADB_SERVER_PORT": "19551"}
                 config = {"schema": "android-tools-clean-lease-v1", "records_directory": str(root / "records"),
-                          "retention": {}, "source_root": str(root), "timeout_seconds": 1, "output_limit_bytes": 4096,
+                          "target_package": "com.osome.stage", "retention": {}, "source_root": str(root),
+                          "timeout_seconds": 1, "output_limit_bytes": 4096,
                           "android_sdk": {"root": "/fixture/sdk"}, "resource_lease": {"executable": "/fixture/provider"},
                           "mobile_native": {"executable": "/fixture/native", "version": "4.4.1"}}
                 def execute(*args, **kwargs):
@@ -398,11 +635,19 @@ class BundleTests(unittest.TestCase):
                     ), patch.object(custody, "_qualified_transport_host", return_value=failure != "unsupported_host"
                     ), patch.object(facade, "load_bundle", return_value=bundle), patch.object(
                         facade, "configuration", return_value=config
-                    ), patch.object(facade, "qualify_clean_pair", return_value={"configuration": config}, side_effect=(
-                        [{"configuration": config}, {"configuration": config}, facade.Error("lease_lost")]
+                    ), patch.object(facade, "qualify_clean_pair", return_value={
+                        "configuration": config, "owner": {"fingerprint": "e" * 64},
+                    }, side_effect=(
+                        [
+                            {"configuration": config, "owner": {"fingerprint": "e" * 64}},
+                            {"configuration": config, "owner": {"fingerprint": "e" * 64}},
+                            facade.Error("lease_lost"),
+                        ]
                         if failure == "final_claim" else None
                     )), patch.object(
                         facade, "clean_records_root", return_value=root / "records"
+                    ), patch.object(
+                        facade, "clean_records_store_root", return_value=root / "records"
                     ), patch.object(
                         native, "execute_android_native", side_effect=execute
                     ), patch.object(sys, "argv", ["android-tools", "--config", "/fixture", "device", "key",
@@ -493,7 +738,8 @@ class BundleTests(unittest.TestCase):
                            f"Path({str(seen)!r}).write_text('fake-adb')\n")
             adb.chmod(0o700)
             cfg = {"schema": "android-tools-clean-lease-v1", "records_directory": str(root / "records"),
-                   "source_root": str(root), "timeout_seconds": 5, "output_limit_bytes": 4096,
+                   "target_package": "com.osome.stage", "source_root": str(root), "timeout_seconds": 5,
+                   "output_limit_bytes": 4096,
                    "retention": {"max_bytes": 10485760, "max_age_seconds": 3600},
                    "mobile_native": {"executable": str(binary), "version": "4.4.1", "sha256": digest(binary)},
                    "resource_lease": {"executable": str(inspector), "sha256": digest(inspector),
@@ -511,9 +757,11 @@ class BundleTests(unittest.TestCase):
                            ADB_SERVER_SOCKET=endpoint)
                 def qualify(_):
                     facade.verify_clean_pins(cfg)
-                    return {"configuration": cfg}
+                    return {"configuration": cfg, "owner": {"fingerprint": "e" * 64}}
                 with patch.object(facade, "qualify_clean_pair", side_effect=qualify), patch.object(
                     facade, "clean_records_root", return_value=root / "records"
+                ), patch.object(
+                    facade, "clean_records_store_root", return_value=root / "records"
                 ), patch.dict(
                     os.environ, env, clear=True
                 ), patch.object(sys, "argv", ["android-tools", "--config", str(config), "device", "key",
@@ -534,7 +782,8 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(os.read(read_fd, 8), b"BC")
                 self.assertEqual(set(json.loads(output.getvalue())), {"invocation_id","error","effect","transport"})
                 self.assertNotIn(marker, output.getvalue())
-                self.assertFalse(any(marker.encode() in path.read_bytes() for path in (root / "records").rglob("*")
+                self.assertFalse(any(marker.encode() in path.read_bytes()
+                                     for path in (root / "records").rglob("*")
                                      if path.is_file()))
             finally:
                 os.close(write_fd)
