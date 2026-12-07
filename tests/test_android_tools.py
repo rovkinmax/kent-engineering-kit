@@ -11,7 +11,9 @@ import runpy
 import socket
 import subprocess
 import sys
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from unittest.mock import Mock
 from types import SimpleNamespace
@@ -324,37 +326,105 @@ class BundleTests(unittest.TestCase):
                 with self.assertRaisesRegex(facade.Error, "clean_records_root_invalid"):
                     facade.clean_records_root(invalid)
 
+    @staticmethod
+    def _clean_records_fixture(home, records_root, owner):
+        config = {
+            "schema": "android-tools-clean-lease-v1",
+            "source_root": str(home / f"project-{owner}"),
+            "records_directory": str(records_root),
+            "target_package": "com.osome.stage",
+            "timeout_seconds": 10,
+            "output_limit_bytes": 4096,
+            "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
+            "mobile_native": {
+                "version": "4.4.1", "executable": "/native", "sha256": "a" * 64,
+            },
+            "resource_lease": {
+                "executable": "/lease", "sha256": "b" * 64,
+                "config": "/host.json", "config_sha256": "c" * 64,
+            },
+            "android_sdk": {"root": "/sdk", "adb_sha256": "d" * 64},
+        }
+        fingerprint = hashlib.sha256(json.dumps(
+            config, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        return config, fingerprint
+
+    def test_concurrent_first_clean_record_directories_accept_safe_winner(self):
+        for owners in (("A", "B"), ("A", "A")):
+            with self.subTest(owners=owners), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary).resolve()
+                root = home / "records"
+                owners_root = root / "owners"
+                inputs = [self._clean_records_fixture(home, root, owner) for owner in owners]
+                expected = [owners_root / fingerprint for _, fingerprint in inputs]
+                contended = {root, owners_root}
+                if expected[0] == expected[1]:
+                    contended.add(expected[0])
+                rendezvous = threading.Barrier(2, timeout=5)
+                mkdir = Path.mkdir
+
+                def racing_mkdir(directory, *args, **kwargs):
+                    if directory in contended:
+                        rendezvous.wait()
+                    return mkdir(directory, *args, **kwargs)
+
+                with (
+                    patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(Path, "mkdir", racing_mkdir),
+                    ThreadPoolExecutor(max_workers=2) as executor,
+                ):
+                    futures = [
+                        executor.submit(facade.clean_records_store_root, *values, create=True)
+                        for values in inputs
+                    ]
+                    self.assertEqual([future.result(timeout=20) for future in futures], expected)
+                    self.assertEqual([
+                        facade.clean_records_store_root(*values, validate_only=True) for values in inputs
+                    ], expected)
+
+    def test_first_clean_record_mkdir_rechecks_unsafe_winner_at_each_level(self):
+        for depth, kind in ((0, "symlink"), (1, "public"), (2, "file")):
+            with self.subTest(depth=depth, kind=kind), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary).resolve()
+                root = home / "records"
+                values = self._clean_records_fixture(home, root, "A")
+                directories = (root, root / "owners", root / "owners" / values[1])
+                for directory in directories[:depth]:
+                    directory.mkdir(mode=0o700)
+                redirected = home / "redirected"
+                redirected.mkdir(mode=0o700)
+                winner = directories[depth]
+                mkdir = Path.mkdir
+
+                def competing_mkdir(directory, *args, **kwargs):
+                    if directory == winner:
+                        if kind == "symlink":
+                            directory.symlink_to(redirected, target_is_directory=True)
+                        elif kind == "public":
+                            mkdir(directory, mode=0o755)
+                            directory.chmod(0o755)
+                        else:
+                            directory.touch()
+                    return mkdir(directory, *args, **kwargs)
+
+                with (
+                    patch.object(facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(Path, "mkdir", competing_mkdir),
+                    self.assertRaisesRegex(facade.Error, "clean_records_namespace_unsafe"),
+                ):
+                    facade.clean_records_store_root(*values, create=True)
+                self.assertEqual(list(redirected.iterdir()), [])
+                self.assertTrue(all(not os.path.lexists(path) for path in directories[depth + 1:]))
+
     def test_clean_records_namespaces_isolate_configured_owners_before_retention(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve()
             explicit_root = home / "shared-private-records"
-
-            def clean_config(owner):
-                return {
-                    "schema": "android-tools-clean-lease-v1",
-                    "source_root": str(home / f"project-{owner}"),
-                    "records_directory": str(explicit_root),
-                    "target_package": "com.osome.stage",
-                    "timeout_seconds": 10,
-                    "output_limit_bytes": 4096,
-                    "retention": {"max_bytes": 1048576, "max_age_seconds": 60},
-                    "mobile_native": {
-                        "version": "4.4.1", "executable": "/native", "sha256": "a" * 64,
-                    },
-                    "resource_lease": {
-                        "executable": "/lease", "sha256": "b" * 64,
-                        "config": "/host.json", "config_sha256": "c" * 64,
-                    },
-                    "android_sdk": {"root": "/sdk", "adb_sha256": "d" * 64},
-                }
-
-            configs = [clean_config(owner) for owner in ("A", "B")]
-            fingerprints = [
-                hashlib.sha256(json.dumps(
-                    config, sort_keys=True, separators=(",", ":"), allow_nan=False,
-                ).encode()).hexdigest()
-                for config in configs
-            ]
+            configs, fingerprints = zip(
+                *(self._clean_records_fixture(home, explicit_root, owner) for owner in ("A", "B")),
+                strict=True,
+            )
             with patch.object(
                 facade.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home)),
             ):
