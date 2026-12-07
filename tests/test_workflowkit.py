@@ -5916,10 +5916,32 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 )
             )
 
+    def test_schema_four_rejects_unsupported_release_source_semantics(self) -> None:
+        for kind, mode, reason in (
+            ("foreign-release-contract", "managed-in-place", "unsupported release.topology_kind"),
+            ("git-release-builder", "metadata-only", "requires adoption_mode"),
+            ("git-release-metadata", "managed-in-place", "requires adoption_mode"),
+        ):
+            with self.subTest(kind=kind, mode=mode):
+                with self.assertRaisesRegex(SpecError, reason):
+                    self.load_schema4_profile(
+                        lambda contents: contents.replace(
+                            'topology_kind = "appsome-release-publication"',
+                            f'topology_kind = "{kind}"',
+                        ).replace(
+                            'adoption_mode = "managed-in-place"',
+                            f'adoption_mode = "{mode}"',
+                        )
+                    )
+
     def test_schema_four_accepts_all_approved_topology_adoption_pairs(
         self,
     ) -> None:
         pairs = (
+            ("git-release-builder", "managed-in-place", ".kent/release/build.sh"),
+            ("git-release-metadata", "metadata-only", ""),
+            ("git-release-builder-or-metadata", "managed-in-place", ".kent/release/build.sh"),
+            ("git-release-builder-or-metadata", "metadata-only", ""),
             ("appsome-release-publication", "managed-in-place", ".kent/release/build.sh"),
             ("puber-release", "managed-in-place", ".kent/release/build.sh"),
             ("sdk-merged-main-publication", "managed-in-place", ".kent/release/build.sh"),
