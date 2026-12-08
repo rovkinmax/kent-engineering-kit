@@ -1,5 +1,20 @@
 # Cooperative resource-lease integration
 
+## Standalone clean facade
+
+Standalone clean `android-tools` requires explicit `--interface standalone`,
+a live provider-owned command and a canonical private standalone receipt.
+Task-owned commands use the existing native invocation and require positive
+verification of the original pending intent by the pinned controller. Neither
+route borrows the other's custody or exports standalone records. Install the
+matched bundle and controller only after outstanding owners and evidence
+repairs have settled on their original pins.
+
+## Retained managed resource-lease integration
+
+The pool-backed protocol below is for retained owners using their original
+bindings until settlement, not for new clean leases.
+
 This opt-in adapter invokes an independently installed `resource-lease` CLI.
 It does not contain the resource service, Android backend, or a Kent lifecycle
 extension. Adoption uses a coordinated Kit/workflow update and Task migration

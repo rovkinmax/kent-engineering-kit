@@ -613,12 +613,12 @@ print(json.dumps({
         )
         return EVIDENCE["finish_run"](self.handle, result)
 
-    def clean_record(self, *, artifact: bool = False):
+    def clean_record(self, *, artifact: bool = False, custody: str = "task-clean-lease-v1"):
         handle = EVIDENCE["begin_run"](
             self.record_root, "device.key", "mobile-native",
             {
                 "device_serial": "emulator-5554", "lease_id": "lease-clean",
-                "generation": 2, "custody": "task-clean-lease-v1",
+                "generation": 2, "custody": custody,
             },
         )
         artifacts = ()
@@ -1110,6 +1110,38 @@ print(json.dumps({
             ["resolve-task", "artifact-read"],
         )
         self.assertEqual(len(self.workflow_calls(calls_path)), calls_before_bad_digest)
+
+    def test_standalone_clean_record_is_denied_by_both_export_routes(self) -> None:
+        handle, manifest_sha = self.clean_record(custody="standalone-clean-lease-v1")
+        _, helper, binding, _, calls_path, env = self.workflow_fixture()
+        with patch.dict(os.environ, env, clear=True), patch.object(Path, "home", return_value=self.root):
+            with self.assertRaisesRegex(EVIDENCE["BindingError"], "local only"):
+                EVIDENCE["export_run"](handle, binding, helper=helper, interface="workflow")
+            with self.assertRaises(EVIDENCE["BindingError"]):
+                EVIDENCE["export_clean_run"](handle, binding, helper=helper, manifest_sha256=manifest_sha)
+        self.assertFalse(calls_path.exists())
+
+    def test_standalone_marker_preserves_storage_operation_and_artifact_limits(self) -> None:
+        root = self.root / "standalone-records"
+        context = {"custody": "standalone-clean-lease-v1"}
+        begin = EVIDENCE["begin_run"]
+        with self.assertRaisesRegex(EVIDENCE["EvidenceError"], "unsupported operation"):
+            begin(root, "device.unimplemented", "mobile-native", context)
+        with self.assertRaises(EVIDENCE["RetentionLimitError"]):
+            begin(root, "device.capture", "mobile-native", context, max_bytes=1048576)
+        self.assertFalse(root.exists())
+        handle = begin(root, "device.capture", "mobile-native", context)
+        image = png_1x1()
+        staged = handle.staging_directory / "screen.png"
+        staged.touch(mode=0o600)
+        staged.write_bytes(image)
+        artifact = {"path": str(staged), "media_type": "image/png", "size_bytes": len(image),
+                    "sha256": hashlib.sha256(image).hexdigest(), "width": 1, "height": 1}
+        result = NATIVE["NativeResult"]("completed", "not_applicable")
+        with self.assertRaises(EVIDENCE["EvidenceError"]):
+            EVIDENCE["finish_run"](handle, result, [{**artifact, "sha256": "0" * 64}])
+        manifest = EVIDENCE["finish_run"](handle, result, [artifact])
+        self.assertEqual(len(json.loads(manifest.read_bytes())["artifacts"]), 1)
 
     def test_clean_export_requires_marker_and_artifact_free_manifest(self) -> None:
         self.finish_native_result()

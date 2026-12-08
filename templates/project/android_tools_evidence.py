@@ -46,6 +46,7 @@ _NATIVE_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _CLEAN_CUSTODY = "task-clean-lease-v1"
+STANDALONE_CLEAN_CUSTODY = "standalone-clean-lease-v1"
 _CLEAN_OPERATIONS = {
     "device.input", "device.key", "device.swipe", "device.tap",
     "device.assert-visible", "device.assert-gone",
@@ -887,7 +888,7 @@ def _context(value: Mapping[str, Any]) -> dict[str, Any]:
                 raise EvidenceError("invalid device_serial")
             result[key] = item
         elif key == "custody":
-            if item != _CLEAN_CUSTODY:
+            if item not in (_CLEAN_CUSTODY, STANDALONE_CLEAN_CUSTODY):
                 raise EvidenceError("invalid custody marker")
             result[key] = item
         else:
@@ -1733,6 +1734,8 @@ def _require_explicit_evidence(info: Mapping[str, Any]) -> None:
 
 
 def _reject_public_clean_export(info: Mapping[str, Any]) -> None:
+    if info.get("custody") == STANDALONE_CLEAN_CUSTODY:
+        raise BindingError("standalone clean invocation is local only")
     if info.get("custody") == _CLEAN_CUSTODY:
         raise BindingError("clean invocation requires the internal clean export")
 

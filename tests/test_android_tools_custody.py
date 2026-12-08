@@ -23,6 +23,26 @@ spec.loader.exec_module(api)
 
 
 class CustodyTests(unittest.TestCase):
+    def test_standalone_receipt_requires_private_canonical_direct_child(self):
+        root = self.root / ".local/state/resource-lease/standalone-receipts"
+        root.mkdir(mode=0o700, parents=True)
+        receipt = root / "receipt"
+        receipt.touch(mode=0o600)
+        self.assertTrue(api.standalone_receipt(receipt, self.root))
+        self.assertFalse(api.standalone_receipt(self.root / "foreign", self.root))
+        alias = root / "alias"
+        alias.symlink_to(receipt)
+        with self.assertRaises(ValueError):
+            api.standalone_receipt(alias, self.root)
+        other_name = self.root / "outside"
+        os.link(receipt, other_name)
+        with self.assertRaises(ValueError):
+            api.standalone_receipt(receipt, self.root)
+        other_name.unlink()
+        receipt.chmod(0o644)
+        with self.assertRaises(ValueError):
+            api.standalone_receipt(receipt, self.root)
+
     def test_private_transport_policy(self):
         for port in (5037, True, 0, 1023, 65536, "7777"):
             with self.assertRaises(ValueError):

@@ -1,6 +1,29 @@
 # Managed interactive Android lease attempts
 
-## Foreground commands with host-selected configuration
+## Standalone clean Android facade
+
+On a qualified clean installation, acquire a disposable lease with a canonical
+receipt directly under the account-private
+`~/.local/state/resource-lease/standalone-receipts/` directory. Run one scoped
+action per owned command:
+
+```text
+resource-lease android exec --lease RECEIPT -- \
+  PINNED_PYTHON -I -S -B PINNED_ANDROID_TOOLS --config PINNED_CLEAN_CONFIG \
+  device key --arguments '{"device_serial":"EXACT_SERIAL","key":"back"}' \
+  --interface standalone
+```
+
+Release the receipt with `resource-lease android release --lease RECEIPT`
+when finished. Do not replay an unknown command. Standalone records are local
+only; Stage credential input remains native-only.
+
+## Retained pool-backed commands
+
+The pool-backed paths below are only for already-enrolled consumers settling
+under their original configuration. Do not use them for new clean leases.
+
+### Foreground commands with host-selected configuration
 
 From a registered physical primary checkout or one of its verified Git
 linked worktrees:
@@ -50,7 +73,7 @@ by removing the foreground-only row or removing the opt-in from the
 regular row, and retain the reader and receipts until known settled.
 These source contracts do not authorize installation or enrollment.
 
-## Direct standalone agent lease
+### Retained direct standalone agent lease
 
 An owner-private host route may optionally add `standalone_intents`, a closed
 list of enabled profile names. Omission or an unlisted profile denies direct

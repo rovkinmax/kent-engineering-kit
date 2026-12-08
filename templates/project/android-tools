@@ -22,8 +22,8 @@ CLEAN_CUSTODY = "task-clean-lease-v1"
 # Exact source bundle: verify and execute the same bytes before any dispatch.
 BUNDLE_HASHES = {
     "android_tools_native.py": "6f74af096efe5512c7b2ec0d55e836ddfdb0a101669fc4c2468bea11b2f225fd",
-    "android_tools_evidence.py": "0d5939f74a65343d3df45a18ca01aa3126e64facdfb47bd61691d2ed8fecf2ce",
-    "android_tools_custody.py": "66390716abd1a32a31f2088e9116ae2ec36d501eee7848cc1ee909d5bf07e40b",
+    "android_tools_evidence.py": "904883e76910bd5e682db3afc8f720fc728e57e008ae04f52500657aef22264e",
+    "android_tools_custody.py": "4cc88ae458cf3da030ee96111de08f1e6ff3ef5bf9e0697fb2882ae8d9618144",
 }
 LIMIT = 262144
 MAX_BUNDLE_FILE_BYTES = 1048576
@@ -277,7 +277,7 @@ def clean_records_root(config, *, validate_only=False):
     return records_root
 
 
-def clean_records_store_root(config, owner_fingerprint, *, create=False, validate_only=False):
+def clean_records_store_root(config, owner_fingerprint, *, create=False, validate_only=False, standalone=False):
     """Resolve the private evidence namespace for this exact qualified clean configuration."""
     if (type(create) is not bool or type(validate_only) is not bool
             or not isinstance(config, dict)
@@ -294,7 +294,7 @@ def clean_records_store_root(config, owner_fingerprint, *, create=False, validat
 
     records_root = clean_records_root(config)
     owners_root = records_root / "owners"
-    namespace = owners_root / owner_fingerprint
+    namespace = owners_root / (owner_fingerprint + "-standalone" if standalone else owner_fingerprint)
     try:
         home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         parts = records_root.parent.relative_to(home).parts
@@ -498,6 +498,29 @@ _CLEAN_CONFIG = "android-tools-clean.json"
 _CLEAN_OWNER = "android-tools-clean-direct.json"
 _CLAIM_FIELDS = ("RESOURCE_LEASE_ANDROID_RECEIPT", "RESOURCE_LEASE_ANDROID_COMMAND",
                  "RESOURCE_LEASE_ANDROID_UNSAFE_FD")
+
+
+def verify_native_child(pair, config_path, action, serial, custody):
+    if sys.platform != "darwin":
+        raise Error("clean_command_mismatch")
+    owner = pair["owner"]
+    fields = (*custody.NATIVE_DIRECT_FIELDS, *_CLAIM_FIELDS, "ANDROID_SERIAL", "ANDROID_HOME",
+              "ANDROID_SDK_ROOT", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT")
+    if any(not os.environ.get(name) for name in fields):
+        raise Error("clean_command_mismatch")
+    environment = {name: os.environ[name] for name in fields}
+    environment.update(HOME=str(_clean_account_home()), PATH="/usr/bin:/bin", LC_ALL="C")
+    reply = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p",
+         '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))',
+         owner["python"]["path"], "-I", "-S", "-B", owner["controller"]["path"],
+         "direct-owned-verify", "--launcher", str(Path(__file__).absolute()),
+         "--config", config_path, "--action", action, "--serial", serial],
+        env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=45, check=False,
+    )
+    if reply.returncode:
+        raise Error("clean_command_mismatch")
 
 
 def unique_object(pairs):
@@ -710,7 +733,8 @@ def main():
     clean_install = _at_clean_installation()
     if clean_install and argv != ["bundle", "qualify-clean-lease"]:
         if (len(argv) < 4 or argv[0] != "--config" or argv[2] not in {"device", "evidence"}
-                or argv[2] == "device" and (len(argv) != 6 or argv[4] != "--arguments")):
+                or argv[2] == "device" and (argv[4:5] != ["--arguments"] or
+                    len(argv) != 6 and (len(argv) != 8 or argv[6:] != ["--interface", "standalone"]))):
             raise Error("clean_arguments_rejected")
     if _first_positional_argument(argv) == "bundle":
         if argv == ["bundle", "qualify-clean-lease"]:
@@ -771,6 +795,9 @@ def main():
         raise Error("clean_arguments_rejected")
     if clean and args.family == "evidence":
         raise Error("clean_public_export_disabled")
+    standalone = clean and args.family == "device" and args.interface == "standalone"
+    if args.family == "device" and args.interface == "standalone" and not standalone and args.attempt is None:
+        raise Error("clean_arguments_rejected")
     if clean:
         records_root = clean_records_root(config)
     elif config is not None and (args.family != "docs" or args.record):
@@ -779,8 +806,10 @@ def main():
         records_root = None
     clean_pair = None
     if clean and args.family == "device":
-        if (argv != ["--config", args.config, "device", args.action, "--arguments", args.arguments]
-                or args.action not in {"input", "key", "swipe", "tap", "assert-visible", "assert-gone"}
+        expected = ["--config", args.config, "device", args.action, "--arguments", args.arguments]
+        if standalone:
+            expected += ["--interface", "standalone"]
+        if (argv != expected
                 or len(args.arguments.encode()) > 16384 or str(Path(args.config)) != args.config):
             raise Error("clean_arguments_rejected")
         clean_pair = qualify_clean_pair(Path(args.config))
@@ -794,16 +823,31 @@ def main():
     borrowed = None
     device_environment = None
     if clean:
-        if args.family == "device" and not any((args.binding_file, args.helper, args.interface,
-                                                args.include_artifacts, args.record)):
-            modules["android_tools_native"].validate_clean_action(f"device.{args.action}", arguments)
-            if not any(key in os.environ for key in _CLAIM_FIELDS):
+        if args.family == "device" and not any((args.binding_file, args.helper, args.include_artifacts,
+                                                args.record)):
+            if standalone and args.action == "input":
+                raise Error("unsupported_operation")
+            try:
+                modules["android_tools_native"].validate_clean_action(f"device.{args.action}", arguments)
+            except ValueError as error:
+                raise Error("unsupported_operation" if str(error) == "unsupported_operation"
+                            else "invalid_arguments") from None
+            custody_module = modules["android_tools_custody"]
+            native_fields = any(key in os.environ for key in custody_module.NATIVE_DIRECT_FIELDS)
+            if not standalone and not native_fields and not any(key in os.environ for key in _CLAIM_FIELDS):
                 direct_handoff(
                     Path(__file__).absolute(), args.config, clean_pair["owner"], args.action, args.arguments,
                 )
                 raise Error("clean_handoff_failed")
             try:
-                borrowed = modules["android_tools_custody"].CleanCommand(
+                receipt = Path(os.environ[_CLAIM_FIELDS[0]])
+                if (custody_module.standalone_receipt(receipt, _clean_account_home()) != standalone
+                        or standalone and native_fields):
+                    raise Error("clean_command_mismatch")
+                if not standalone:
+                    verify_native_child(clean_pair, args.config, args.action, arguments["device_serial"],
+                                        custody_module)
+                borrowed = custody_module.CleanCommand(
                     config, arguments["device_serial"], os.environ,
                 )
             except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
@@ -876,7 +920,9 @@ def main():
     elif args.family == "preview":
         safe_context = {"target": arguments.get("target", "")}
     if clean:
-        safe_context["custody"] = CLEAN_CUSTODY
+        safe_context["custody"] = (
+            modules["android_tools_evidence"].STANDALONE_CLEAN_CUSTODY if standalone else CLEAN_CUSTODY
+        )
     native = modules["android_tools_native"]
     evidence = modules["android_tools_evidence"]
     def before_effect():
@@ -905,8 +951,9 @@ def main():
 
     try:
         if clean:
+            scope = {"standalone": True} if standalone else {}
             records_root = clean_records_store_root(
-                config, clean_pair["owner"]["fingerprint"], create=True,
+                config, clean_pair["owner"]["fingerprint"], create=True, **scope,
             )
         reservation = evidence.reservation_for_operation(
             operation, config["output_limit_bytes"],

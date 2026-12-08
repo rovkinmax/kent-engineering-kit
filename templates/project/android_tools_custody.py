@@ -806,6 +806,24 @@ def inspect_clean_command(executable, receipt, expected, sdk, inherited):
     return env
 
 
+NATIVE_DIRECT_FIELDS = (
+    "APPSOME_DIRECT_SESSION", "APPSOME_DIRECT_STEP", "APPSOME_DIRECT_OPERATION",
+)
+
+
+def standalone_receipt(receipt, home):
+    root = home / ".local/state/resource-lease/standalone-receipts"
+    if receipt.parent != root:
+        return False
+    if root.resolve(strict=True) != root or receipt.resolve(strict=True) != receipt:
+        raise Error("clean_command_mismatch")
+    private(root, directory=True)
+    private(receipt)
+    if receipt.lstat().st_nlink != 1:
+        raise Error("clean_command_mismatch")
+    return True
+
+
 class CleanCommand:
     """One foreground invocation under the provider's already-claimed command."""
 

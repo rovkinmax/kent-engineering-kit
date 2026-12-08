@@ -602,10 +602,15 @@ class BundleTests(unittest.TestCase):
         for failure, scope in ((None, b"BC"), ("drain_unknown", b"B"), ("lease_lost", b"B"),
                                ("provider_failed", b"B"), ("query_timeout", b"B"),
                                ("invalid_provider_output", b"B"), ("provider_version_mismatch", b"B"),
-                               ("final_claim", b"B"), ("unsupported_host", b"")):
+                               ("final_claim", b"B"), ("unsupported_host", b""),
+                               ("standalone", b"BC"), ("standalone_unknown", b"B")):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
-                receipt = root / "receipt"
+                standalone = failure in {"standalone", "standalone_unknown"}
+                receipt = (root / ".local/state/resource-lease/standalone-receipts/receipt"
+                           if standalone else root / "receipt")
+                if standalone:
+                    receipt.parent.mkdir(mode=0o700, parents=True)
                 identity = ("a"*32, 2, "emulator-5576")
                 receipt.write_text(json.dumps({"id": identity[0]}))
                 receipt.chmod(0o600)
@@ -613,7 +618,8 @@ class BundleTests(unittest.TestCase):
                 os.set_blocking(read_fd, False)
                 inspect_env = {"ANDROID_SERIAL": identity[2], "ANDROID_ADB_SERVER_PORT": "19551"}
                 config = {"schema": "android-tools-clean-lease-v1", "records_directory": str(root / "records"),
-                          "target_package": "com.osome.stage", "retention": {}, "source_root": str(root),
+                          "target_package": "com.osome.stage",
+                          "retention": {"max_bytes": 1048576} if standalone else {}, "source_root": str(root),
                           "timeout_seconds": 1, "output_limit_bytes": 4096,
                           "android_sdk": {"root": "/fixture/sdk"}, "resource_lease": {"executable": "/fixture/provider"},
                           "mobile_native": {"executable": "/fixture/native", "version": "4.4.1"}}
@@ -623,7 +629,8 @@ class BundleTests(unittest.TestCase):
                     wrapped = kwargs["_clean_transport"](("/fixture/native",))
                     self.assertEqual((wrapped[0], wrapped[-1]), ("/usr/bin/sandbox-exec", "/fixture/native"))
                     kwargs["before_effect"]()
-                    error = None if failure == "final_claim" else failure
+                    error = {"final_claim": None, "standalone": None,
+                             "standalone_unknown": "drain_unknown"}.get(failure, failure)
                     return native.NativeResult("completed" if error is None else "unknown",
                                                "unknown", error)
                 output = io.StringIO()
@@ -648,16 +655,20 @@ class BundleTests(unittest.TestCase):
                         facade, "clean_records_root", return_value=root / "records"
                     ), patch.object(
                         facade, "clean_records_store_root", return_value=root / "records"
-                    ), patch.object(
+                    ), patch.object(facade, "_clean_account_home", return_value=root), patch.object(
+                        facade, "verify_native_child", return_value=None
+                    ) as verifier, patch.object(
                         native, "execute_android_native", side_effect=execute
                     ), patch.object(sys, "argv", ["android-tools", "--config", "/fixture", "device", "key",
-                                 "--arguments", json.dumps({"device_serial": identity[2], "key": "back"})]
+                                 "--arguments", json.dumps({"device_serial": identity[2], "key": "back"}),
+                                 *(["--interface", "standalone"] if standalone else [])]
                     ), redirect_stdout(output):
                         if failure == "unsupported_host":
                             with self.assertRaisesRegex(facade.Error, "clean_transport_unqualified"):
                                 facade.main()
                         else:
-                            self.assertEqual(facade.main(), int(failure is not None))
+                            self.assertEqual(facade.main(), int(failure not in {None, "standalone"}))
+                        self.assertEqual(verifier.call_count, int(not standalone))
                     if failure == "unsupported_host":
                         with self.assertRaises(BlockingIOError):
                             os.read(read_fd, 2)
@@ -669,7 +680,7 @@ class BundleTests(unittest.TestCase):
                     self.assertEqual(manifest["invocation_id"], result["invocation_id"])
                     self.assertEqual(manifest["context"], {
                         **dict(zip(("lease_id", "generation", "device_serial"), identity)),
-                        "custody": "task-clean-lease-v1",
+                        "custody": "standalone-clean-lease-v1" if standalone else "task-clean-lease-v1",
                     })
                 finally:
                     os.close(write_fd)
@@ -758,7 +769,9 @@ class BundleTests(unittest.TestCase):
                 def qualify(_):
                     facade.verify_clean_pins(cfg)
                     return {"configuration": cfg, "owner": {"fingerprint": "e" * 64}}
-                with patch.object(facade, "qualify_clean_pair", side_effect=qualify), patch.object(
+                with patch.object(facade, "verify_native_child"), patch.object(
+                    facade, "qualify_clean_pair", side_effect=qualify
+                ), patch.object(
                     facade, "clean_records_root", return_value=root / "records"
                 ), patch.object(
                     facade, "clean_records_store_root", return_value=root / "records"
@@ -771,7 +784,9 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(os.read(read_fd, 8), b"BC")
                 self.assertEqual(seen.read_text(), "fake-adb")
                 marker = "synthetic-private-marker"
-                with patch.object(facade, "qualify_clean_pair", side_effect=qualify), patch.object(
+                with patch.object(facade, "verify_native_child"), patch.object(
+                    facade, "qualify_clean_pair", side_effect=qualify
+                ), patch.object(
                     facade, "clean_records_root", return_value=root / "records"
                 ), patch.dict(
                     os.environ, env, clear=True
