@@ -53,11 +53,16 @@ RELEASE_FIELDS = {
     "builder_path",
     "snapshot_path",
 }
-RELEASE_TOPOLOGY_ADOPTIONS = {
-    "appsome-release-publication": ("managed-in-place",),
-    "puber-release": ("managed-in-place",),
-    "sdk-merged-main-publication": ("managed-in-place", "metadata-only"),
-    "slack-reader-release": ("managed-in-place",),
+RELEASE_SOURCE_CONTRACTS = {
+    "git-release-builder": ("managed-in-place",),
+    "git-release-metadata": ("metadata-only",),
+    "git-release-builder-or-metadata": ("managed-in-place", "metadata-only"),
+}
+LEGACY_RELEASE_TOPOLOGY_ALIASES = {
+    "appsome-release-publication": "git-release-builder",
+    "puber-release": "git-release-builder",
+    "sdk-merged-main-publication": "git-release-builder-or-metadata",
+    "slack-reader-release": "git-release-builder",
 }
 WORK_KIND_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 SEMVER_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -1185,9 +1190,10 @@ def release_profile(raw: Any) -> ReleaseProfile:
 
 
 def validate_release_adoption(release: ReleaseProfile) -> None:
-    if release.topology_kind not in RELEASE_TOPOLOGY_ADOPTIONS:
+    contract = LEGACY_RELEASE_TOPOLOGY_ALIASES.get(release.topology_kind, release.topology_kind)
+    accepted_adoptions = RELEASE_SOURCE_CONTRACTS.get(contract)
+    if accepted_adoptions is None:
         raise SpecError(f"unsupported release.topology_kind {release.topology_kind!r}")
-    accepted_adoptions = RELEASE_TOPOLOGY_ADOPTIONS[release.topology_kind]
     if release.adoption_mode not in accepted_adoptions:
         if len(accepted_adoptions) == 1:
             raise SpecError(
