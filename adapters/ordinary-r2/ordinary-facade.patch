@@ -1,6 +1,8 @@
 --- workflow-project-memory
 +++ workflow-project-memory
-@@ -10,13 +10,17 @@
+@@ -8,17 +8,22 @@
+ import os
+ from pathlib import Path
  import re
 +import selectors
  import shutil
@@ -12,13 +14,18 @@
  import tomllib
  import hashlib
 +import types
- 
++import uuid
+
  sys.dont_write_bytecode = True
- 
+
  MAX_NATIVE_OUTPUT = 1024 * 1024
 +NATIVE_READ_TIMEOUT = 30
  MAX_NATIVE_TASKS = 256
-@@ -328,9 +332,31 @@
+ NATIVE_TASK_PAGE_LIMIT = 100
+ MAX_RECEIPT_BYTES = 1024 * 1024
+@@ -326,13 +331,35 @@
+     executable = shutil.which("kent")
+     if executable is None:
          raise ValueError("Kent executable unavailable")
 -    with tempfile.TemporaryFile() as output:
 -        subprocess.run([executable, *arguments], cwd=workspace, stdout=output,
@@ -57,12 +64,12 @@
 +                child.wait()
 +    raw = bytes(raw)
      return raw
-@@ -369,24 +395,37 @@
-             or ".." in Path(value).parts or str(Path(value)) != value):
-         raise ValueError("invalid absolute installation binding")
+
+
+@@ -371,22 +398,35 @@
      return Path(value)
-+
-+
+
+
 +def bound_profile(project_id, primary, workspace_id, binding_sha256,
 +                  expected_memory, *, core=None):
 +    source = Path(__file__).with_name("profile_source.py")
@@ -74,8 +81,8 @@
 +        project_id, primary, workspace_id, binding_sha256, expected_memory,
 +        reader=record_bytes, core=core,
 +    )
- 
- 
++
++
 +def with_settings_root(result):
 +    expected = PREADMISSION
 +    settings_root = (expected.get("settings_root")
@@ -106,9 +113,9 @@
 -                    "primary_root": str(primary), "primary_workspace_id": primary_workspace_id,
 -                    "binding_sha256": None, "receipt": None, "binding": None}
          raise ValueError("native R2 source binding unavailable")
- 
+
      binding_raw = record_bytes(None, binding_path, private=True,
-@@ -403,13 +417,6 @@
+@@ -403,13 +443,6 @@
      if not isinstance(binding["profile_sha256"], str) or not SHA256_PATTERN.fullmatch(
              binding["profile_sha256"]):
          raise ValueError("invalid installed profile digest")
@@ -122,7 +129,7 @@
      receipt_path = absolute_binding(binding["receipt_path"])
      kit_root = canonical_root(binding["kit_root"])
      if (not isinstance(binding["receipt_sha256"], str)
-@@ -463,8 +470,6 @@
+@@ -463,8 +496,6 @@
          raise ValueError("published roots differ from installed bindings")
      memory = receipt["project_memory"]
      bootstrap_closed(memory, {"root", "project_key", "project_uid", "legacy_task_ids"})
@@ -131,7 +138,7 @@
      legacy = memory["legacy_task_ids"]
      if (not isinstance(legacy, list) or len(legacy) > MAX_SOURCE_FILES
              or any(not isinstance(item, str) for item in legacy)
-@@ -472,13 +477,20 @@
+@@ -472,36 +503,109 @@
          raise ValueError("invalid legacy task inventory")
      for task_id in legacy:
          bootstrap_key(task_id)
@@ -153,53 +160,122 @@
 +        "settings_root": profile["settings_root"],
 +        "enrollment_sha256": profile["enrollment_sha256"],
      }
- 
- 
-@@ -502,6 +514,34 @@
-     if native_project_id(primary) != project_id:
+
+
+-def native_project_id(workspace):
+-    return bootstrap_key(native_read(["project", str(workspace)], workspace).decode().strip())
++def project_uuid(value):
++    if not isinstance(value, str):
++        raise ValueError("native project identity is invalid")
++    value = value.removeprefix("project-")
++    parsed = uuid.UUID(value)
++    if str(parsed) != value or parsed.version != 4:
++        raise ValueError("native project identity is invalid")
++    return value
+
+
+-def native_primary(project_id, workspace, *, require_git=True):
+-    rows = native_read(["project", "list"], workspace).decode("utf-8").splitlines()
+-    if len(rows) > 256:
+-        raise ValueError("native project inventory incomplete")
+-    matches = [row.split("\t") for row in rows
+-               if row.split("\t", 1)[0] == project_id]
+-    if len(matches) != 1 or len(matches[0]) != 3:
++def storage_project_id(native_project):
++    bare = project_uuid(native_project)
++    bindings = Path.home() / ".kent/project-memory-bindings"
++    candidates = [key for key in (bare, f"project-{bare}")
++                  if os.path.lexists(bindings / f"{key}.json")]
++    if len(candidates) != 1:
++        raise ValueError("native R2 source binding is missing or ambiguous")
++    # Admission below verifies the selected binding, receipt, and enrollment.
++    return candidates[0]
++
++
++def native_workspace_catalog(workspace):
++    rows = []
++    offset = 0
++    project_id = None
++    while True:
++        inventory = native_json([
++            "project", "workspaces", "--project", str(workspace),
++            "--offset", str(offset), "--limit", "100", "--json",
++        ], workspace)
++        required = {"project_id", "workspaces", "offset"}
++        if not required <= inventory.keys() <= required | {"next_offset"}:
++            raise ValueError("native workspace inventory has an unsupported page")
++        items = inventory.get("workspaces")
++        observed = inventory.get("project_id")
++        project_uuid(observed)
++        if ((project_id is not None and observed != project_id)
++                or type(inventory.get("offset")) is not int or inventory["offset"] != offset
++                or not isinstance(items, list) or len(items) > 100
++                or (offset > 0 and not items)
++                or len(rows) + len(items) > 256):
++            raise ValueError("native workspace inventory incomplete")
++        project_id = observed
++        rows.extend(items)
++        if "next_offset" not in inventory:
++            break
++        following = inventory["next_offset"]
++        if type(following) is not int or len(items) != 100 or following != offset + 100 or following >= 256:
++            raise ValueError("native workspace inventory has an invalid continuation")
++        offset = following
++    identities = set()
++    roots = set()
++    matches = []
++    for item in rows:
++        if not isinstance(item, dict) or type(item.get("is_default")) is not bool:
++            raise ValueError("native workspace inventory incomplete")
++        identity = bootstrap_key(item.get("workspace_id"))
++        root = absolute_binding(item.get("root_path"))
++        if identity in identities or root in roots:
++            raise ValueError("native workspace inventory is ambiguous")
++        identities.add(identity)
++        roots.add(root)
++        if item["is_default"]:
++            matches.append((root, identity))
++    if len(matches) != 1:
+         raise ValueError("native primary workspace unresolved")
+-    primary_path = Path(matches[0][2]).expanduser()
+-    if not primary_path.is_absolute():
+-        primary_path = workspace / primary_path
+-    primary_value = str(primary_path)
+-    primary = git_root(primary_value) if require_git else canonical_root(primary_value)
+-    if native_project_id(primary) != project_id:
++    return project_id, *matches[0]
++
++
++def native_project_id(workspace):
++    return native_workspace_catalog(workspace)[0]
++
++
++def native_primary(project_id, workspace, *, require_git=True):
++    observed, root, workspace_id = native_workspace_catalog(workspace)
++    primary = git_root(str(root)) if require_git else canonical_root(str(root))
++    if observed != project_id or native_workspace_catalog(primary) != (project_id, primary, workspace_id):
          raise ValueError("native primary project mismatch")
      return primary
 +
 +
 +def native_primary_workspace_id(project_id, primary, workspace):
-+    rows = []
-+    offset = 0
-+    while True:
-+        inventory = native_json([
-+            "project", "workspaces", "--project", project_id,
-+            "--offset", str(offset), "--limit", "100", "--json",
-+        ], workspace)
-+        items = inventory.get("workspaces")
-+        if (inventory.get("project_id") != project_id
-+                or inventory.get("offset") != offset
-+                or not isinstance(items, list) or len(items) > 100
-+                or len(rows) + len(items) > 256):
-+            raise ValueError("native workspace inventory incomplete")
-+        rows.extend(items)
-+        if len(items) < 100:
-+            break
-+        offset += len(items)
-+    matches = [
-+        item for item in rows
-+        if isinstance(item, dict) and item.get("is_default") is True
-+        and item.get("root_path") == str(primary)
-+    ]
-+    if len(matches) != 1:
++    observed, root, workspace_id = native_workspace_catalog(workspace)
++    if (observed, root) != (project_id, primary):
 +        raise ValueError("native primary workspace unresolved")
-+    return bootstrap_key(matches[0].get("workspace_id"))
- 
- 
++    return workspace_id
+
+
  def native_current_session(task, session_id):
-@@ -510,7 +550,7 @@
+@@ -510,7 +614,7 @@
                 for item in (task.get(field) if isinstance(task.get(field), list) else []))
- 
- 
+
+
 -def native_worktree_task_hint(workspace, session_id):
 +def native_worktree_task_hint(workspace, session_id, *, strict_workspace=False):
      status = native_json([
          "worktree", "status", "--session", session_id, "--json",
      ], workspace)
-@@ -537,6 +577,8 @@
+@@ -537,6 +641,8 @@
          if (recorded_root != observed_root or recorded_root != workspace_root
                  or effective_workdir != recorded_root):
              raise ValueError("native worktree status conflicts")
@@ -208,7 +284,7 @@
          return None
      if not isinstance(target_worktree, dict) or not isinstance(reported_worktree, dict):
          raise ValueError("native worktree status incomplete")
-@@ -553,6 +595,8 @@
+@@ -553,6 +659,8 @@
      if effective_workdir != worktree_root:
          raise ValueError("native worktree status conflicts")
      if worktree_root != workspace:
@@ -216,8 +292,8 @@
 +            raise ValueError("native Session workspace differs")
          return None
      return worktree_name
- 
-@@ -793,11 +837,15 @@
+
+@@ -793,11 +901,15 @@
          maximum=MAX_RECEIPT_BYTES)
      if hashlib.sha256(receipt_raw).hexdigest() != installation["receipt_sha256"]:
          raise ValueError("source receipt changed during admission")
@@ -235,10 +311,28 @@
 +            or current_profile["settings_root"] != installation["settings_root"]
 +            or current_profile["enrollment_sha256"] != installation["enrollment_sha256"]):
 +        raise ValueError("external storage configuration changed during admission")
- 
- 
+
+
  def preflight_source_admission(interface, request):
-@@ -829,7 +877,10 @@
+@@ -806,9 +918,10 @@
+     elif interface == "mcp":
+         bootstrap_closed(request, mcp_request_fields(request), "r2-mcp-request-v1")
+     standalone = interface == "mcp" and "standalone_binding" in request
++    janitor = interface == "workflow" and request.get("operation") == "resolve-janitor"
+     if standalone and "task_locator" in request:
+         raise ValueError("standalone binding conflicts with Task locator")
+-    if interface == "workflow" and request.get("operation") == "resolve-janitor":
++    if janitor:
+         bootstrap_closed(request, {
+             "schema", "operation", "workspace_path", "native_context",
+         }, "r2-workflow-request-v1")
+@@ -824,12 +937,15 @@
+     # Preserve unadopted primary callers before requiring a Task/session lookup.
+     # The fixed primary profile and installation binding must prove legacy mode;
+     # any R2 configuration or binding continues through the strict path below.
+-    if (not standalone and not os.environ.get("KENT_TASK_ID")
++    if (not standalone and not os.environ.get("KENT_TASK_ID") and not os.environ.get("KENT_SESSION_ID")
+             and request.get("task_locator") is None
              and request.get("native_context") is None):
          project_id = native_project_id(requested_workspace)
          primary = native_primary(project_id, requested_workspace, require_git=False)
@@ -250,7 +344,7 @@
          if installation["mode"] == "legacy" and requested_workspace == primary:
              return {
                  **installation, "interface": interface, "standalone": False,
-@@ -841,15 +892,25 @@
+@@ -841,15 +957,25 @@
      if standalone:
          if os.environ.get("KENT_TASK_ID"):
              raise ValueError("standalone binding conflicts with native task")
@@ -277,7 +371,7 @@
              "standalone_binding_sha256": hashlib.sha256(json.dumps(
                  request["standalone_binding"], ensure_ascii=False, sort_keys=True,
                  separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest(),
-@@ -859,7 +920,10 @@
+@@ -859,7 +985,10 @@
      task, script, session_id = native_task_context(request, workspace, project_id)
      if task is None:
          primary = native_primary(project_id, workspace)
@@ -289,7 +383,34 @@
          if installation["mode"] == "legacy":
              return {
                  **installation, "interface": interface, "standalone": False,
-@@ -978,7 +1042,6 @@
+@@ -877,10 +1006,24 @@
+     bootstrap_key(workspace_id)
+     if (task.get("project", {}).get("default_workspace_id") != workspace_id
+             or str(workspace) != (task.get("worktree_path") or str(primary))
+-            or native_project_id(primary) != project_id):
++            or native_workspace_catalog(primary) != (project_id, primary, workspace_id)):
+         raise ValueError("native task workspace differs")
+-    installation = installation_records(project_id, primary, workspace_id)
+     task_id = summary["id"]
++    exact_binding = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
++    exact = (installation_records(project_id, primary, workspace_id)
++             if janitor or os.path.lexists(exact_binding) else None)
++
++    def legacy_task(installation):
++        return (installation["mode"] == "legacy"
++                or task_id in installation["receipt"]["project_memory"]["legacy_task_ids"])
++
++    if janitor or (exact is not None and legacy_task(exact)):
++        installation = exact
++    else:
++        namespace = storage_project_id(project_id)
++        installation = exact if exact is not None else installation_records(namespace, primary, workspace_id)
++        if installation["project_id"] != project_id and legacy_task(installation):
++            raise ValueError("legacy Task requires its exact native project binding")
+     if installation["mode"] == "legacy":
+         return {
+             **installation, "interface": interface, "standalone": False,
+@@ -978,7 +1121,6 @@
          raise ValueError("native source pre-admission required")
      assert_preadmission(project_id, Path(expected["workspace"]), primary,
                          summary["id"], primary_workspace_id)
@@ -297,7 +418,7 @@
      binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
      if not os.path.lexists(binding_path):
          raise ValueError("native R2 installation binding unavailable")
-@@ -994,13 +1057,6 @@
+@@ -994,13 +1136,6 @@
              or binding["profile_sha256"] != expected.get("profile_sha256")
              or binding["kit_root"] != expected.get("kit_root")):
          raise ValueError("native source binding differs from admission")
@@ -311,7 +432,7 @@
      receipt_raw = record_bytes(core, Path(binding["receipt_path"]),
                                 maximum=MAX_RECEIPT_BYTES)
      if core._digest(receipt_raw) != binding["receipt_sha256"]:
-@@ -1027,6 +1083,15 @@
+@@ -1027,6 +1162,15 @@
      if not isinstance(memory, dict) or set(memory) != {
              "root", "project_key", "project_uid", "legacy_task_ids"}:
          raise ValueError("invalid cutover memory declaration")
@@ -327,7 +448,58 @@
      if any(memory[key] != config[key] for key in ("root", "project_key", "project_uid")):
          raise ValueError("cutover configuration differs")
      legacy = memory["legacy_task_ids"]
-@@ -1157,11 +1222,11 @@
+@@ -1075,7 +1219,8 @@
+
+ def resolve_native(core, request, *, initialize=False):
+     workspace = git_root(request["workspace_path"])
+-    project_id = native_read(["project", str(workspace)], workspace).decode().strip()
++    native_project, native_primary_root, native_workspace = native_workspace_catalog(workspace)
++    project_id = storage_project_id(native_project)
+     core._key(project_id)
+     task_id = os.environ.get("KENT_TASK_ID")
+     session_id = os.environ.get("KENT_SESSION_ID")
+@@ -1104,16 +1249,17 @@
+     if script is None:
+         session_id = core._key(session_id)
+     task = core._json(native_read(
+-        ["task", "show", task_id, "--project", project_id, "--json"], workspace))
++        ["task", "show", task_id, "--project", native_project, "--json"], workspace))
+     summary = task.get("summary")
+     if (not isinstance(summary, dict) or summary.get("id") != task_id
+-            or summary.get("project_id") != project_id):
++            or summary.get("project_id") != native_project):
+         raise ValueError("native task identity mismatch")
+     source = task.get("source_workspace")
+     if not isinstance(source, dict) or source.get("is_primary") is not True:
+         raise ValueError("native primary workspace unresolved")
+     primary = git_root(source.get("root_path"))
+     if (task.get("project", {}).get("default_workspace_id") != source.get("workspace_id")
++            or (primary, source.get("workspace_id")) != (native_primary_root, native_workspace)
+             or str(workspace) != (task.get("worktree_path") or str(primary))):
+         raise ValueError("native task workspace mismatch")
+     if script is not None:
+@@ -1137,8 +1283,9 @@
+     if not isinstance(context, dict):
+         raise ValueError("acceptance requires graph-owned Script")
+     workspace = git_root(request["workspace_path"])
+-    project = native_read(["project", str(workspace)], workspace).decode().strip()
+-    task, script, _ = native_task_context(request, workspace, project)
++    native_project, native_primary_root, native_workspace = native_workspace_catalog(workspace)
++    project = storage_project_id(native_project)
++    task, script, _ = native_task_context(request, workspace, native_project)
+     if task is None or script is None:
+         raise ValueError("acceptance requires current native Script")
+     source = task.get("source_workspace")
+@@ -1147,7 +1294,7 @@
+     primary = git_root(source.get("root_path"))
+     if (task.get("project", {}).get("default_workspace_id") != source.get("workspace_id")
+             or str(workspace) != (task.get("worktree_path") or str(primary))
+-            or native_project_id(primary) != project):
++            or (primary, source.get("workspace_id")) != (native_primary_root, native_workspace)):
+         raise ValueError("acceptance primary workspace differs")
+     assert_preadmission(project, workspace, primary, task["summary"]["id"],
+                         source["workspace_id"])
+@@ -1157,11 +1304,11 @@
      if graph.get("workflow_id") != workflow:
          raise ValueError("acceptance graph identity differs")
      def selector():
@@ -344,7 +516,7 @@
          if (not isinstance(command, str) or not command
                  or command.startswith("/") or "\\" in command or "\x00" in command
                  or any(part in ("", ".", "..") for part in command.split("/"))):
-@@ -1342,7 +1407,10 @@
+@@ -1342,7 +1489,10 @@
      store, task, locator = (resolve_standalone(core, request) if "standalone_binding" in request
                              else resolve_native(core, request))
      if operation == "resolve-mcp":

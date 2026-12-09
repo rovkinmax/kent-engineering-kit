@@ -18,6 +18,8 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "adapters/ordinary-r2/profile_source.py"
 INSTALLER = ROOT / "scripts/install-ordinary-r2"
+NATIVE_UUID = "c6a85a71-6d87-49b9-bf61-3af87806499c"
+STORAGE_PROJECT = f"project-{NATIVE_UUID}"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import test_project_memory as _test_project_memory
@@ -291,6 +293,103 @@ class ProfileSourceTests(unittest.TestCase):
 
 
 class OrdinaryFacadeTests(unittest.TestCase):
+    def test_standalone_and_janitor_require_exact_native_binding(self):
+        facade = built_facade()
+        workspace = Path("/synthetic/root")
+        workspace_id = "workspace-current"
+        project = NATIVE_UUID
+        source = {"workspace_id": workspace_id, "root_path": str(workspace), "is_primary": True}
+        task = {"summary": {"id": "task-qualified"}, "source_workspace": source,
+                "project": {"default_workspace_id": workspace_id}}
+        standalone = {"schema": "r2-mcp-request-v1", "operation": "resolve-mcp",
+                      "workspace_path": str(workspace), "standalone_binding": {
+                          "project_path": "/synthetic/R2/project", "project_uid": "project-uid",
+                          "task_key": "task-key", "task_uid": "task-uid", "task_binding_sha256": "b" * 64,
+                      }}
+        janitor = {"schema": "r2-workflow-request-v1", "operation": "resolve-janitor",
+                   "workspace_path": str(workspace),
+                   "native_context": {"task_id": "task-qualified", "node_id": "janitor-node"}}
+        exact = Mock(return_value={"mode": "r2", "project_id": project,
+                                   "receipt": {"project_memory": {"legacy_task_ids": []}}})
+        alternate = Mock(side_effect=AssertionError("unrelated routes may not select an alternate namespace"))
+        with patch.dict(os.environ, {}, clear=True), patch.dict(facade.__dict__, {
+                "canonical_root": Path, "git_root": Path,
+                "native_workspace_catalog": lambda _path: (project, workspace, workspace_id),
+                "native_task_context": lambda *_args: (task, janitor["native_context"], None),
+                "storage_project_id": alternate, "installation_records": exact, "confirm_source_binding": Mock(),
+        }):
+            for interface, request in (("mcp", standalone), ("workflow", janitor)):
+                binding = facade.preflight_source_admission(interface, request)
+                self.assertEqual(binding["project_id"], project)
+                exact.assert_called_with(project, workspace, workspace_id)
+        alternate.assert_not_called()
+
+    def test_machine_catalog_and_historical_storage_binding_are_distinct(self):
+        facade = built_facade()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binding_root = root / ".kent/project-memory-bindings"
+            binding_root.mkdir(parents=True)
+            workspace = root / "source"
+            workspace.mkdir()
+            row = {"workspace_id": "workspace-old", "root_path": str(workspace), "is_default": True}
+            reply = {"project_id": NATIVE_UUID, "offset": 0, "workspaces": [row]}
+            native_json = Mock(return_value=reply)
+            with patch.object(Path, "home", return_value=root), patch.object(facade, "native_json", native_json):
+                with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                    facade.storage_project_id(NATIVE_UUID)
+                binding = binding_root / f"{STORAGE_PROJECT}.json"
+                binding.write_bytes(b"unchanged historical binding")
+                for project in (NATIVE_UUID, STORAGE_PROJECT):
+                    reply["project_id"] = project
+                    self.assertEqual(facade.native_workspace_catalog(workspace), (project, workspace, "workspace-old"))
+                    self.assertEqual(facade.storage_project_id(project), STORAGE_PROJECT)
+                    reply["next_offset"] = 1
+                    with self.assertRaisesRegex(ValueError, "invalid continuation"):
+                        facade.native_workspace_catalog(workspace)
+                    del reply["next_offset"]
+                self.assertEqual(binding.read_bytes(), b"unchanged historical binding")
+                native_json.assert_called_with(
+                    ["project", "workspaces", "--project", str(workspace), "--offset", "0", "--limit", "100", "--json"],
+                    workspace,
+                )
+                (binding_root / f"{NATIVE_UUID}.json").touch()
+                with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                    facade.storage_project_id(NATIVE_UUID)
+                reply["workspaces"] = [row, dict(row)]
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    facade.native_workspace_catalog(workspace)
+                reply["workspaces"] = [row]
+                reply["project_id"] = "project-not-a-uuid"
+                with self.assertRaises(ValueError):
+                    facade.native_workspace_catalog(workspace)
+
+    def test_machine_catalog_follows_exact_continuation_and_rejects_cross_page_ambiguity(self):
+        facade = built_facade()
+        root = Path("/fixture")
+        primary = {"workspace_id": "workspace-primary", "root_path": str(root), "is_default": True}
+        entries = [{"workspace_id": f"workspace-child-{i}", "root_path": str(root / str(i)), "is_default": False}
+                   for i in range(100)]
+        first = {"project_id": NATIVE_UUID, "offset": 0, "workspaces": entries, "next_offset": 100}
+        second = {"project_id": NATIVE_UUID, "offset": 100, "workspaces": [primary]}
+        read = Mock(side_effect=(first, second))
+        with patch.object(facade, "native_json", read):
+            self.assertEqual(facade.native_workspace_catalog(root), (NATIVE_UUID, root, "workspace-primary"))
+        self.assertEqual([call.args[0][5] for call in read.call_args_list], ["0", "100"])
+        for invalid in (
+            {**second, "offset": 99},
+            {**second, "project_id": STORAGE_PROJECT},
+            {**second, "workspaces": [primary, entries[0]]},
+            {**second, "workspaces": [{**primary, "is_default": False}]},
+        ):
+            with patch.object(facade, "native_json", side_effect=(first, invalid)), self.assertRaises(ValueError):
+                facade.native_workspace_catalog(root)
+        first_with_primary = {**first, "workspaces": [primary, *entries[1:]]}
+        empty = {**second, "workspaces": []}
+        with patch.object(facade, "native_json", side_effect=(first_with_primary, empty)), \
+                self.assertRaisesRegex(ValueError, "incomplete"):
+            facade.native_workspace_catalog(root)
+
     def test_session_workspace_is_checked_before_standalone_project_selection(self):
         facade = built_facade()
         workspace = Path("/synthetic/ordinary-r2-project-b")
@@ -455,7 +554,9 @@ class OrdinaryFacadeTests(unittest.TestCase):
 
         overrides = {
             "git_root": lambda value: Path(value),
-            "native_project_id": lambda _path: "project-a",
+            "native_workspace_catalog": lambda _path: (
+                "project-a", primary, "workspace-a"),
+            "storage_project_id": lambda _project: "project-a",
             "native_task_context": lambda _request, _workspace, _project: (
                 task, request["native_context"], None),
             "native_read": native_read,
@@ -544,7 +645,10 @@ class KitWorkflowEntryTests(unittest.TestCase):
             "legacy_task_ids": [],
         }
         fixture.receipt["project_memory"] = memory
+        fixture.receipt["project_id"] = STORAGE_PROJECT
         fixture.pin_adapter_receipt()
+        fixture.installation_binding["project_id"] = STORAGE_PROJECT
+        fixture.installation_binding_path = fixture.installation_binding_path.with_name(f"{STORAGE_PROJECT}.json")
         fixture.write_adapter_binding()
 
         install = subprocess.run(
@@ -570,13 +674,13 @@ class KitWorkflowEntryTests(unittest.TestCase):
         binding_sha = hashlib.sha256(fixture.installation_binding_path.read_bytes()).hexdigest()
         enrollment = {
             "schema": profile_source.ENROLLMENT_SCHEMA,
-            "project_id": "project-test",
+            "project_id": STORAGE_PROJECT,
             "primary_workspace_id": "workspace-test",
             "primary_root": str(primary),
             "settings_root": str(settings),
             "v2_binding_sha256": binding_sha,
         }
-        enrollment_path = enrollment_directory / "project-test.json"
+        enrollment_path = enrollment_directory / f"{STORAGE_PROJECT}.json"
         enrollment_path.write_text(json.dumps(enrollment, sort_keys=True, separators=(",", ":")))
         enrollment_path.chmod(0o600)
 
@@ -586,17 +690,22 @@ class KitWorkflowEntryTests(unittest.TestCase):
         delegated_kent.chmod(0o700)
         original_kent.write_text(
             f"#!{sys.executable}\n"
-            "import json, subprocess, sys\n"
+            "import json, os, subprocess, sys\n"
             f"delegated = {str(delegated_kent)!r}\n"
             f"primary = {str(primary)!r}\n"
+            f"project = {STORAGE_PROJECT!r} if os.environ.get('NATIVE_PREFIX') else {NATIVE_UUID!r}\n"
             "args = sys.argv[1:]\n"
-            "if args == ['project', 'workspaces', '--project', 'project-test', "
+            "if args == ['project', 'workspaces', '--project', primary, "
             "'--offset', '0', '--limit', '100', '--json']:\n"
-            "    print(json.dumps({'project_id':'project-test','offset':0,"
+            "    print(json.dumps({'project_id':project,'offset':0,"
             "      'workspaces':[{'workspace_id':'workspace-test',"
             "      'root_path':primary,'is_default':True}]}))\n"
             "else:\n"
-            "    raise SystemExit(subprocess.run([sys.executable, delegated, *args]).returncode)\n"
+            "    old_args = ['project-test' if arg == project else arg for arg in args]\n"
+            "    result = subprocess.run([sys.executable, delegated, *old_args], capture_output=True, text=True)\n"
+            "    sys.stdout.write(result.stdout.replace('project-test', project))\n"
+            "    sys.stderr.write(result.stderr)\n"
+            "    raise SystemExit(result.returncode)\n"
         )
         original_kent.chmod(0o700)
 
@@ -649,6 +758,14 @@ class KitWorkflowEntryTests(unittest.TestCase):
         ))
         initialized = call("initialize-task")
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        task_binding = store.path / "tasks/OSM-130/task.json"
+        task_bytes = task_binding.read_bytes()
+        self.assertEqual(json.loads(task_bytes)["external_refs"][0]["project_id"], STORAGE_PROJECT)
+        bare = call("resolve-task")
+        prefixed = call("resolve-task", environment={"NATIVE_PREFIX": "1"})
+        self.assertEqual((bare.returncode, prefixed.returncode), (0, 0), bare.stderr + prefixed.stderr)
+        self.assertEqual(json.loads(bare.stdout), json.loads(prefixed.stdout))
+        self.assertEqual(task_binding.read_bytes(), task_bytes)
 
         first = call(
             "publish", document_key="tasks/OSM-130/plan",
