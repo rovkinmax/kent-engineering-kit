@@ -462,6 +462,10 @@ release adapters. URLs, secrets, wrappers and policy remain project-owned.
 explicit synchronized subset. Validate paths before approved writes; no
 automatic migration or activation.
 
+The [adapter ownership rules](../adapters/README.md) document read-only
+validation of a project-owned Android delegate for historical profiles
+whose managed classification is pinned.
+
 Schema/versioned profile, release and command interfaces are defined by the
 loader and [example profile](project-profile.example.toml). Platform details
 stay in adapters: mobile resources/evidence are conditional dependencies, not

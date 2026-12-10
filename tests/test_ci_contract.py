@@ -1281,8 +1281,13 @@ jobs:
         self.assertTrue(job["runner_environment_asserted"])
         self.assertNotIn("RUNNER_ENVIRONMENT", job["effective_environment"])
         checkout = [step for step in job["steps"] if step["uses"].startswith("actions/checkout@")]
-        self.assertEqual(len(checkout), 1)
-        self.assertRegex(checkout[0]["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(len(checkout), 2)
+        for step in checkout:
+            self.assertRegex(step["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+            self.assertIs(step["with"]["persist-credentials"], False)
+        self.assertEqual(checkout[0]["with"]["path"], "source")
+        self.assertEqual(checkout[1]["with"]["path"], "legacy-android-fixture")
+        self.assertEqual(checkout[1]["with"]["ref"], "87c685aa614bd5d6ae4272078500533ca25a571d")
         self.assertFalse(job["checkout_persist_credentials"])
         for step in job["steps"]:
             self.assertNotIn("RUNNER_ENVIRONMENT", step["effective_environment"])

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -19,7 +21,6 @@ from workflowkit.profile import ProjectProfile
 
 
 ADAPTER_TEMPLATES = {
-    "android_tools": REPO_ROOT / "templates" / "project" / "android-tools",
     "resource_lease": REPO_ROOT / "templates" / "project" / "resource-lease-client",
     "jira_api": REPO_ROOT / "templates" / "project" / "jira-api.sh",
     "mobile_evidence_audit": (
@@ -226,6 +227,33 @@ def validate_project_owned_target(
         )
 
 
+def validate_legacy_android_delegate(target: Path) -> None:
+    marker = target.with_name(f"{target.name}.project-owned")
+    hint = "install the project-owned android_tools delegate and its digest marker"
+    try:
+        mode = marker.lstat().st_mode
+        if not stat.S_ISREG(mode) or mode & 0o022:
+            raise ValueError("invalid project-owned marker file")
+        with marker.open("rb") as stream:
+            pin = re.fullmatch(rb"sha256:([a-f0-9]{64})\n", stream.read(73))
+        if pin is None:
+            raise ValueError("invalid project-owned marker digest")
+        validate_project_owned_target(target, kind="android_tools delegate")
+        if target.lstat().st_mode & 0o022:
+            raise ValueError("android_tools delegate is writable by group or others")
+        with target.open("rb") as stream:
+            delegate = stream.read(4097)
+        if len(delegate) > 4096 or not delegate.startswith(b"#!/bin/sh\n"):
+            raise ValueError("expected a small POSIX shell android_tools delegate")
+        if hashlib.sha256(delegate).hexdigest().encode() != pin[1]:
+            raise ValueError("android_tools delegate differs from its project-owned marker")
+        for name in ("android_tools_native.py", "android_tools_evidence.py", "android_tools_custody.py"):
+            if os.path.lexists(target.with_name(name)):
+                raise ValueError("legacy Android bundle siblings must be resolved by the project owner")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{hint}: {error}") from error
+
+
 def plan_synchronization(
     source: Path,
     target: Path,
@@ -321,7 +349,10 @@ def plan_project_synchronization(
         if not configured_path:
             continue
         target = project_target(project_root, configured_path)
-        if key in managed_adapter_keys:
+        if key == "android_tools" and key in managed_adapter_keys:
+            validate_legacy_android_delegate(target)
+            status_label = "project-owned"
+        elif key in managed_adapter_keys:
             source = ADAPTER_TEMPLATES.get(key)
             if source is None:
                 raise ValueError(
@@ -334,16 +365,6 @@ def plan_project_synchronization(
                 update=update,
             )
             plans.append(plan)
-            if key == "android_tools":
-                for sibling in ("android_tools_native.py", "android_tools_evidence.py",
-                                "android_tools_custody.py"):
-                    sibling_target = project_target(
-                        project_root, str(Path(configured_path).parent / sibling)
-                    )
-                    plans.append(plan_synchronization(
-                        REPO_ROOT / "templates" / "project" / sibling,
-                        sibling_target, key=f"{key}.{sibling}", update=update,
-                    ))
             status_label = plan.status
         else:
             validate_project_owned_target(
