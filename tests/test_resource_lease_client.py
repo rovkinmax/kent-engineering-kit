@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -23,6 +24,33 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+# Historical Kit fixture at 87c685aa614bd5d6ae4272078500533ca25a571d.
+LEGACY_ANDROID_FILES = {
+    "templates/project/android-tools": "7169fd033dec43e3f5d7f68c81a33e454a515152dda9c38a4115712075dd996c",
+    "tests/test_android_tools_custody.py": "d5ee845b20fdc975a5ae350c254ed5116c52b6d8aa671ddb242d9222d19cb981",
+    "tests/test_android_tools_native.py": "fad481e53a5bcc0635a21395933cb90de45e4088cb5623485687e6743d4bdaca",
+}
+
+
+def legacy_android_fixture():
+    selected = os.environ.get("KIT_TEST_LEGACY_ANDROID_ROOT")
+    if selected is None:
+        if os.environ.get("KIT_REQUIRE_LEGACY_ANDROID_PAIR") == "1":
+            raise ValueError("paired verification requires KIT_TEST_LEGACY_ANDROID_ROOT")
+        raise unittest.SkipTest("set KIT_TEST_LEGACY_ANDROID_ROOT for the legacy Android pair")
+    root = Path(selected)
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError("expected a canonical legacy Kit fixture root")
+    for name, digest in LEGACY_ANDROID_FILES.items():
+        path = root / name
+        if path.resolve() != path or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"unexpected legacy fixture: {name}")
+    launcher = root / "templates/project/android-tools"
+    facade = runpy.run_path(str(launcher))
+    facade["load_bundle"]()
+    return root, facade
+
+
 SCRIPT = ROOT / "templates/project/resource-lease-client"
 loader = importlib.machinery.SourceFileLoader("resource_client_tested", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -928,7 +956,8 @@ class ResourceLeaseClientTests(unittest.TestCase):
             })
 
     def seed_prune_handoff_runs(self):
-        from test_android_tools_custody import api
+        root, _ = legacy_android_fixture()
+        api = runpy.run_path(str(root / "tests/test_android_tools_custody.py"))["api"]
 
         self.runs.mkdir(mode=0o700, exist_ok=True)
         root = self.runs.resolve()
@@ -1463,9 +1492,9 @@ with open({str(self.allocator_log)!r}, "a") as log:
         self.attempt = str(uuid.uuid4())
 
     def install_android_facade(self):
-        for file in ("android-tools", "android_tools_custody.py",
-                     "android_tools_evidence.py", "android_tools_native.py"):
-            shutil.copy2(ROOT / "templates/project" / file, self.installation / file)
+        root, facade = legacy_android_fixture()
+        for file in ("android-tools", *facade["BUNDLE_HASHES"]):
+            shutil.copy2(root / "templates/project" / file, self.installation / file)
 
     def dispatch_android(self, arguments, *, cwd=None, environ=None, action="key", program=None):
         entry = (
@@ -2752,7 +2781,8 @@ else:
                     helper.kill()
 
     def test_managed_android_dispatch_matches_original_lease_after_route_removal(self):
-        from test_android_tools_native import PNG
+        root, facade = legacy_android_fixture()
+        png = runpy.run_path(str(root / "tests/test_android_tools_native.py"))["PNG"]
 
         android_settings = self.home / "android-settings.json"
         records = self.home / "records"
@@ -2787,7 +2817,7 @@ if args == ["--version"]:
     print("fixture-mobile-native 1.0")
 elif (args[:6] == ["screenshot", "--platform", "android", "--device",
                   "emulator-5574", "--output"] and len(args) == 7):
-    Path(args[6]).write_bytes({PNG!r})
+    Path(args[6]).write_bytes({png!r})
 elif args != ["key", "--platform", "android", "--device", "emulator-5574", "back"]:
     raise SystemExit(2)
 """)
@@ -2883,16 +2913,14 @@ elif args != ["key", "--platform", "android", "--device", "emulator-5574", "back
             self.assertEqual(capture["artifacts"][0]["media_type"], "image/png")
             capture_manifest = records / "runs" / capture["invocation_id"] / "manifest.json"
             artifact = json.loads(capture_manifest.read_bytes())["artifacts"][0]
-            self.assertEqual((capture_manifest.parent / artifact["local_locator"]).read_bytes(), PNG)
+            self.assertEqual((capture_manifest.parent / artifact["local_locator"]).read_bytes(), png)
             self.assertFalse((self.root / self.attempt / client.UNCERTAINTY_MARKER).exists())
             self.assert_result(self.invoke("end", env=poison), "finished")
             ended = True
             self.assertNotEqual(dispatch({"key": "back"}).returncode, 0)
             # With admission disabled and the lease settled, retained evidence
             # is still readable by this bundle without using the allocator.
-            from test_android_tools import facade
-
-            evidence = facade.load_bundle()["android_tools_evidence"]
+            evidence = facade["load_bundle"]()["android_tools_evidence"]
             original = capture_manifest.read_bytes()
             reopened = evidence.open_run(records, capture["invocation_id"])
             self.assertTrue(evidence._run_info(reopened.run_directory, reopened.invocation_id)["managed"])

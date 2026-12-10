@@ -276,6 +276,15 @@ APK/application target, and the runtime evidence required.
 `kit_managed_adapters` is the explicit subset synchronized from toolkit
 templates. Required adapters outside that list are project-owned.
 
+An existing profile may retain its historical `android_tools` managed entry
+when the profile bytes are pinned by its installed controller. Place
+`<delegate filename>.project-owned` beside the project-owned POSIX shell
+delegate, containing a single `sha256:<lowercase hex digest>` line terminated
+by LF. Adapter sync verifies the marker, delegate and absence of legacy
+Python siblings in both modes, and reports `project-owned`. Missing or
+mismatched files require project-owner repair. New profiles register the
+delegate outside the managed subset.
+
 `mobile_evidence_audit` fails closed when evidence contains broad-log
 artifacts, common authentication/account payload markers, or symlinks. It
 reports filenames and reasons without echoing matched content. Project
