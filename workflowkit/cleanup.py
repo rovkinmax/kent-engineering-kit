@@ -251,7 +251,7 @@ def _session_row(value: Any) -> dict[str, Any]:
         if row[key] is not None:
             _string(row[key], f"Session {key}", maximum=256)
     expected = f"projects/{row['project_id']}/sessions/{row['session_id']}"
-    if row["artifact_relpath"] != expected:
+    if row["artifact_relpath"] not in (expected, expected.replace("projects/project-", "projects/", 1)):
         raise CleanupError("native Session artifact_relpath differs from its identity")
     device, inode = row["device"], row["inode"]
     if (device is None) != (inode is None):

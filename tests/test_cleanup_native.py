@@ -325,7 +325,7 @@ class NativeCleanupTests(unittest.TestCase):
         def append(args, *, cwd, **kwargs):
             self.assertEqual(cwd, self.project_root)
             self.assertEqual(args[:4], ["task", "comment", "add", TASK])
-            self.assertEqual(args[args.index("--project") + 1], PROJECT)
+            self.assertEqual(args[args.index("--project") + 1], PROJECT.removeprefix("project-"))
             self.assertEqual(args[args.index("--author") + 1], "agent")
             self.assertNotIn("KENT_SESSION_ID", kwargs["environment"])
             counter.append(args)
@@ -419,7 +419,7 @@ class NativeCleanupTests(unittest.TestCase):
         def runner(args, *, cwd, **kwargs):
             self.assertEqual(cwd, self.project_root)
             if args[0] == "project":
-                return 0, PROJECT.encode(), b""
+                return 0, canonical_bytes({"project_id": PROJECT, "project_key": "KIT"}), b""
             if args[:2] == ["task", "show"]:
                 return 0, json.dumps(detail).encode(), b""
             if args[:3] == ["workflow", "graph", "inspect"]:
@@ -1038,7 +1038,7 @@ class NativeCleanupTests(unittest.TestCase):
         def runner(args, *, cwd, **_kwargs):
             observations.append(cwd)
             if args[0] == "project":
-                return 0, PROJECT.encode(), b""
+                return 0, canonical_bytes({"project_id": PROJECT, "project_key": "KIT"}), b""
             if args[:2] == ["task", "show"]:
                 return 0, json.dumps(detail).encode(), b""
             if args[:3] == ["workflow", "graph", "inspect"]:
@@ -1772,6 +1772,53 @@ class NativeCleanupTests(unittest.TestCase):
     def test_prepare_attachment_handoff_and_executor_use_native_cleanup_context(self):
         self._exercise_cleanup_handoff(external=False)
 
+    def test_prepare_observes_bare_native_project(self):
+        bare = PROJECT.removeprefix("project-")
+        for table in ("sessions", "tasks", "workspaces"):
+            self.writer.execute(f"UPDATE {table} SET project_id=?", (bare,))
+        self.writer.execute(
+            "UPDATE sessions SET artifact_relpath=replace(artifact_relpath, ?, ?)", (PROJECT, bare),
+        )
+        self.writer.commit()
+        self._exercise_cleanup_handoff(external=False, bare_project=True)
+
+    def test_supervision_preserves_typed_project_from_native_uuid(self):
+        bare = PROJECT.removeprefix("project-")
+        self.writer.execute("UPDATE sessions SET project_id=?", (bare,))
+        self.writer.execute("UPDATE tasks SET project_id=?", (bare,))
+        self.writer.commit()
+        backend = NativeCleanupBackend(
+            workspace=self.project_root, kent=sys.executable, context=self.context,
+            runner=self.runner,
+        )
+        request = {
+            "schema": "merged-cleanup-register-request-v1",
+            "task_ids": [TASK], "reused_root_session_ids": [],
+        }
+        comments = []
+
+        def runner(args, **kwargs):
+            if args == ["session-id"]:
+                return 0, f"Short ID: 1\nUUID: {SESSION}\nLog path: /tmp/session.log\n".encode(), b""
+            self.assertEqual(args[:6], ["task", "comment", "add", TASK, "--project", bare])
+            comments.append({"author_kind": "agent", "body": args[-1]})
+            return 0, b"", b""
+
+        with (
+            mock.patch.dict(os.environ, {"KENT_SESSION_ID": SESSION}),
+            mock.patch.object(backend, "runner", side_effect=runner) as run,
+            mock.patch.object(backend, "_task_comment_records", return_value=comments),
+        ):
+            self.assertEqual(backend.register_supervisor(request)["project_id"], PROJECT)
+            self.assertEqual(json.loads(comments[0]["body"])["project_id"], PROJECT)
+            self.writer.execute("UPDATE tasks SET project_id=?", (bare.replace("1111", "7777"),))
+            self.writer.commit()
+            backend._snapshots.clear()
+            run.reset_mock()
+            with self.assertRaisesRegex(CleanupError, "same|share the current Project"):
+                backend.register_supervisor(request)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [["session-id"]])
+
     def test_external_r2_cleanup_handoff(self):
         self._exercise_cleanup_handoff(external=True)
 
@@ -1997,10 +2044,11 @@ class NativeCleanupTests(unittest.TestCase):
             ):
                 resolve()
 
-    def _exercise_cleanup_handoff(self, *, external, rootless=False):
+    def _exercise_cleanup_handoff(self, *, external, rootless=False, bare_project=False):
+        native_project = PROJECT.removeprefix("project-") if bare_project else PROJECT
         task_root = self.root / "task-worktree"
         task_root.mkdir()
-        (self.persistence / f"projects/{PROJECT}/sessions").mkdir(parents=True)
+        (self.persistence / f"projects/{native_project}/sessions").mkdir(parents=True)
         r2_root = self.root / "r2"
         r2_root.mkdir()
         adapter = self.project_root / ".kent/scripts/workflow-project-memory"
@@ -2044,7 +2092,7 @@ class NativeCleanupTests(unittest.TestCase):
         graph_response = {"workflow_id": WORKFLOW, "graph": self._policy_graph()}
         task_detail = {
             "summary": {
-                "id": TASK, "project_id": PROJECT, "workflow_id": WORKFLOW,
+                "id": TASK, "project_id": native_project, "workflow_id": WORKFLOW,
                 "short_id": "KIT-1",
             },
             "status": {"native_state": "active"},
@@ -2372,9 +2420,9 @@ class NativeCleanupTests(unittest.TestCase):
                     if args[0] == "project":
                         self.assertIn(args[1], {str(task_root), str(self.project_root)})
                         self.assertFalse(structured)
-                        return PROJECT
+                        return native_project
                     if args[0] == "task":
-                        self.assertEqual(args, ["task", "show", TASK, "--project", PROJECT, "--json"])
+                        self.assertEqual(args, ["task", "show", TASK, "--project", native_project, "--json"])
                         return {
                             **script_detail,
                             "current_scripts": [{
@@ -2387,13 +2435,31 @@ class NativeCleanupTests(unittest.TestCase):
                     self.assertEqual(args, ["workflow", "graph", "inspect", WORKFLOW, "--json"])
                     return graph_response
 
+                project_lookup = {}
+
+                def cli_read(args):
+                    if args[0] == "project":
+                        self.assertEqual(args[1], "--json")
+                        self.assertIn(args[2], {str(task_root), str(self.project_root)})
+                        return canonical_bytes({
+                            "project_id": project_lookup.get(args[2], native_project), "project_key": "KIT",
+                        })
+                    if args[0] == "task":
+                        self.assertEqual(args[4], PROJECT.removeprefix("project-"))
+                        args = [*args[:4], native_project, *args[5:]]
+                    return canonical_bytes(native_read(task_root, args))
+
                 with (
                     mock.patch.dict(os.environ, {}, clear=True),
-                    mock.patch.object(script_backend, "_delivery_native_read", side_effect=native_read),
+                    mock.patch.object(script_backend, "_read", side_effect=cli_read),
                     mock.patch.object(operations, "native_local_context", return_value=self.context),
                 ):
                     branch["value"] = "disposal"
                     valid_context = {**native_context, "transition_branch_key": "disposal"}
+                    project_lookup[str(self.project_root)] = native_project.replace("1111", "7777")
+                    with self.assertRaisesRegex(ValueError, "Script.*workspace|Script.*root"):
+                        script_backend.load_handoff(handoff, valid_context)
+                    project_lookup.clear()
                     with self.assertRaisesRegex(ValueError, "Script ownership"):
                         script_backend.load_handoff(handoff, {
                             **valid_context, "transition_branch_key": "wrong",
@@ -2528,7 +2594,7 @@ class NativeCleanupTests(unittest.TestCase):
                 self.assertEqual(resource["inode"], sibling.stat().st_ino)
                 self.assertEqual(resource["owner_task_id"], TASK)
                 self.assertEqual(resource["evidence_reference"], proof["evidence_reference"])
-                session_parent = self.persistence / f"projects/{PROJECT}/sessions"
+                session_parent = self.persistence / f"projects/{native_project}/sessions"
                 session_sibling = session_parent / "exact-preserved-artifact"
                 session_sibling.mkdir()
                 session_proof = {**proof, "path": str(session_sibling), "kind": "archive"}
