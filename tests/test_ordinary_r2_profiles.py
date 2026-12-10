@@ -291,6 +291,121 @@ class ProfileSourceTests(unittest.TestCase):
         self.records[enrollment_path] = raw
         self.assertIn(profile_path, self.records)
 
+    def test_composed_resolve_mcp_uses_enrolled_receipt_profile_and_fails_closed(self):
+        facade = built_facade()
+        facade_dir = self.root / "composed-facade"
+        facade_dir.mkdir(mode=0o700)
+        facade.__file__ = str(facade_dir / "kent-project-memory")
+        profile_source_copy = facade_dir / "profile_source.py"
+        profile_source_copy.write_bytes(SOURCE.read_bytes())
+        profile_source_copy.chmod(0o600)
+
+        enrollment_dir = self.home / ".kent/ordinary-r2/enrollments"
+        enrollment_dir.mkdir(mode=0o700, parents=True)
+        enrollment_dir.chmod(0o700)
+        core = sys.modules[ProjectMemory.__module__]
+        launcher = ".kent/adapters/mcp/renamed-design-provider"
+
+        def write_profile(slug, *, write_enrollment=True, write_profile_file=True, before_projection=None):
+            project_id, workspace_id, binding_sha, memory, enrollment_raw = (
+                self.records_by_slug[slug]
+            )
+            enrollment_path = enrollment_dir / f"{project_id}.json"
+            if write_enrollment:
+                enrollment_path.write_bytes(enrollment_raw)
+                enrollment_path.chmod(0o600)
+            profile_path = self.settings[slug] / ".kent/workflow-profile.toml"
+            profile_raw = self.records[profile_path]
+            if slug == "appsome":
+                profile_raw += (
+                    f'\n[mcp_servers]\n"figma-api" = "{launcher}"\n'
+                    f'\n[adapters]\nfigma_api_server = "{launcher}"\n'
+                ).encode()
+            else:
+                profile_raw += f'\n[adapters]\nfigma_api_server = "{launcher}"\n'.encode()
+            if write_profile_file:
+                profile_path.write_bytes(profile_raw)
+                profile_path.chmod(0o600)
+            config = {key: memory[key] for key in ("root", "project_key", "project_uid")}
+            config["mode"] = "r2"
+            facade.PREADMISSION = {
+                "mode": "r2", "project_id": project_id,
+                "primary_root": str(self.primary[slug]),
+                "primary_workspace_id": workspace_id,
+                "binding_sha256": binding_sha,
+                "config": config,
+                "settings_root": str(self.settings[slug]),
+                "enrollment_sha256": hashlib.sha256(enrollment_raw).hexdigest(),
+                "receipt": {"project_memory": memory},
+            }
+            request = {
+                "schema": "r2-mcp-request-v1", "operation": "resolve-mcp",
+                "workspace_path": str(self.primary[slug]),
+            }
+
+            def resolve_native(_core, _request):
+                if before_projection is not None:
+                    before_projection(enrollment_path, enrollment_raw, profile_raw)
+                return object(), "fixture-task", {
+                    "path": str(self.root / "task.json"), "sha256": "d" * 64,
+                }
+
+            with patch.dict(facade.__dict__, {"resolve_native": resolve_native}):
+                result = facade.dispatch(core, request)
+            return result, enrollment_path, enrollment_raw, profile_path, profile_raw
+
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            appsome, enrollment_path, enrollment_raw, profile_path, profile_raw = (
+                write_profile("appsome")
+            )
+            self.assertEqual(appsome["settings_mcp_servers"], {"figma-api": launcher})
+            self.assertEqual(appsome["settings_root"], str(self.settings["appsome"]))
+            self.assertNotIn("profile", appsome)
+
+            kit, _, _, _, _ = write_profile("kit")
+            self.assertEqual(kit["settings_mcp_servers"], {})
+
+            alternate_settings = self.root / "alternate-settings"
+            (alternate_settings / ".kent").mkdir(mode=0o700, parents=True)
+
+            def switch_enrollment(path, raw, profile):
+                alternate_profile = alternate_settings / ".kent/workflow-profile.toml"
+                alternate_profile.write_bytes(profile.replace(
+                    launcher.encode(), b".kent/adapters/mcp/other-design-provider",
+                ))
+                alternate_profile.chmod(0o600)
+                path.write_text(json.dumps({**json.loads(raw), "settings_root": str(alternate_settings)}))
+
+            with self.assertRaisesRegex(ValueError, "external storage configuration changed after admission"):
+                write_profile("appsome", before_projection=switch_enrollment)
+            write_profile("appsome")
+
+            changed_enrollment = json.loads(enrollment_raw)
+            changed_enrollment["v2_binding_sha256"] = "f" * 64
+            enrollment_path.write_text(json.dumps(changed_enrollment))
+            enrollment_path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "enrollment identity differs"):
+                write_profile("appsome", write_enrollment=False,
+                              write_profile_file=False)
+
+            write_profile("appsome")
+            profile_path.write_text(profile_raw.decode().replace(
+                launcher, ".kent/adapters/mcp/../../outside",
+            ))
+            profile_path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "invalid project MCP server declaration"):
+                write_profile("appsome", write_enrollment=False,
+                              write_profile_file=False)
+
+            write_profile("appsome")
+            profile_path.write_text(profile_raw.decode().replace(
+                'project_uid = "appsome-uid"', 'project_uid = "foreign-uid"',
+            ))
+            profile_path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "differs from installation"):
+                write_profile("appsome", write_enrollment=False,
+                              write_profile_file=False)
+
 
 class OrdinaryFacadeTests(unittest.TestCase):
     def test_standalone_and_janitor_require_exact_native_binding(self):

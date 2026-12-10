@@ -34,6 +34,18 @@ MAX_TREE = 20000
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 OID = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def matches_receipted_memory(declaration, memory):
+    """Check the source declaration without selecting a new storage root."""
+    identity = {
+        "mode": "r2",
+        "project_key": memory["project_key"],
+        "project_uid": memory["project_uid"],
+    }
+    return declaration == identity or declaration == (identity | {"root": memory["root"]})
+
+
 PROJECT_PREFIXES = (".kent/scripts/", ".kent/commands/", ".kent/context/",
                     ".kent/skills/", ".kent/workflows/")
 KIT_PREFIXES = ("scripts/", "workflowkit/", "templates/", "agents/", "global/",
@@ -744,10 +756,7 @@ def inspect_source(*, receipt_path, receipt_sha256, project_id, workflow_id,
         require(profile.get("policies", {}).get("delivery_reliability") == "v1",
                 "delivery policy not enabled")
         memory_config = profile.get("project_memory")
-        closed(memory_config, ("root", "project_key", "project_uid", "mode"))
-        require(memory_config["mode"] == "r2"
-                and all(memory_config[name] == memory[name]
-                        for name in ("root", "project_key", "project_uid")),
+        require(matches_receipted_memory(memory_config, memory),
                 "cutover memory configuration differs")
     for command in profile.get("commands", {}).values():
         require(isinstance(command, str), "invalid profile command")

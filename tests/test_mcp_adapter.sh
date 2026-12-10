@@ -84,6 +84,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import tomllib
 import uuid
 
 MAX_BODY = 8 * 1024 * 1024
@@ -236,7 +237,7 @@ if operation == "resolve-mcp":
         supplied = request.get("standalone_binding")
         if supplied != expected_binding or os.environ.get("KENT_TASK_ID", ""):
             fail("standalone_binding_required")
-        response({
+        result = {
             "mode": "r2",
             "binding_ref": {
                 "path": str(task_root / "task.json"),
@@ -244,7 +245,22 @@ if operation == "resolve-mcp":
             },
             "settings_root": settings_root,
             "settings_project_key": settings_project_key,
-        })
+        }
+        if os.environ.get("KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS") != "1":
+            profile_path = Path(settings_root) / ".kent/workflow-profile.toml"
+            profile = (
+                tomllib.loads(profile_path.read_text(encoding="utf-8"))
+                if profile_path.exists() else {}
+            )
+            declarations = profile.get("mcp_servers", {})
+            adapters = profile.get("adapters", {})
+            if not isinstance(declarations, dict) or not isinstance(adapters, dict):
+                fail("invalid_server_declarations")
+            declarations = dict(declarations)
+            if "figma_api_server" in adapters:
+                declarations.setdefault("figma-api", adapters["figma_api_server"])
+            result["settings_mcp_servers"] = declarations
+        response(result)
     else:
         fail("unknown_mode")
 elif operation == "new-invocation":
@@ -383,6 +399,95 @@ chmod +x "$memory_bin/kent-project-memory"
 # its copied MCP wrappers while retaining the narrow protocol fixture.
 HOME="$home" python3 "$repo_root/scripts/install-ordinary-r2" --apply >/dev/null
 ordinary_bin="$home/.kent/ordinary-r2/bin"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$ordinary_bin/kent-project-memory" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_bytes()
+namespace = {"__file__": sys.argv[1], "__name__": "_mcp_profile_projection_test"}
+exec(compile(source, sys.argv[1], "exec"), namespace)
+project = namespace["project_mcp_server_declarations"]
+launcher = ".kent/adapters/mcp/renamed-design-provider"
+assert project({
+    "mcp_servers": {"figma-api": launcher},
+    "adapters": {"figma_api_server": launcher},
+}, "appsome") == {"figma-api": launcher}
+assert project({"adapters": {"figma_api_server": launcher}}, "appsome") == {
+    "figma-api": launcher,
+}
+assert project({"adapters": {"figma_api_server": launcher}}, "kent-engineering-kit") == {}
+assert project({"mcp_servers": {"other": ".kent/adapters/mcp/other"}}, "appsome") == {
+    "other": ".kent/adapters/mcp/other",
+}
+assert project({}, "appsome") == {}
+for profile in (
+    {"mcp_servers": {"figma-api": launcher},
+     "adapters": {"figma_api_server": ".kent/adapters/mcp/other"}},
+    {"mcp_servers": {"figma-api": 7}},
+    {"mcp_servers": {"figma-api": ".kent/adapters/mcp/../outside"}},
+):
+    try:
+        project(profile, "appsome")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid MCP profile declaration was accepted")
+
+# The composed facade must project declarations from the R2 admission's
+# retained receipt and the exact enrollment-bound Settings profile.
+receipt_memory = {
+    "root": "/fixture/retained-r2", "project_key": "appsome",
+    "project_uid": "fixture-appsome", "legacy_task_ids": ["retained-task"],
+}
+profile_identity = {
+    "config": {key: receipt_memory[key] for key in ("root", "project_key", "project_uid")} | {"mode": "r2"},
+    "settings_root": "/fixture/settings",
+    "enrollment_sha256": "b" * 64,
+}
+namespace["PREADMISSION"] = {
+    "mode": "r2", "project_id": "project-appsome",
+    "primary_root": "/fixture/appsome", "primary_workspace_id": "workspace-appsome",
+    "binding_sha256": "a" * 64, "receipt": {"project_memory": receipt_memory},
+    **profile_identity,
+}
+bound_profiles = [{**profile_identity, "profile": {"mcp_servers": {"figma-api": launcher}}}]
+def fixture_bound_profile(project_id, primary, workspace_id, binding_sha256,
+                          expected_memory, *, core=None):
+    assert (project_id, str(primary), workspace_id, binding_sha256) == (
+        "project-appsome", "/fixture/appsome", "workspace-appsome", "a" * 64,
+    )
+    assert expected_memory == receipt_memory
+    return bound_profiles[0]
+namespace["bound_profile"] = fixture_bound_profile
+assert namespace["bound_mcp_server_declarations"](object()) == {
+    "figma-api": launcher,
+}
+bound_profiles[0] = {
+    **profile_identity,
+    "profile": {"adapters": {"figma_api_server": launcher}},
+}
+assert namespace["bound_mcp_server_declarations"](object()) == {
+    "figma-api": launcher,
+}
+bound_profiles[0] = {
+    **profile_identity,
+    "profile": {"adapters": {"figma_api_server": launcher}},
+    "enrollment_sha256": "c" * 64,
+}
+try:
+    namespace["bound_mcp_server_declarations"](object())
+except ValueError as error:
+    assert str(error) == "external storage configuration changed after admission"
+else:
+    raise AssertionError("MCP projection accepted a different enrollment digest")
+namespace["PREADMISSION"]["mode"] = "legacy"
+try:
+    namespace["bound_mcp_server_declarations"](object())
+except ValueError:
+    pass
+else:
+    raise AssertionError("legacy source admission must not project R2 declarations")
+PY
 cp "$memory_bin/kent-project-memory" "$ordinary_bin/kent-project-memory"
 chmod 700 "$ordinary_bin/kent-project-memory"
 call_adapter="$ordinary_bin/kent-mcp-call"
@@ -415,9 +520,16 @@ printf '%s\n' "$kit_standalone_binding" >"$home/.kent/test-binding-kit.json"
 export KENT_MCP_KIT_WORKSPACE="$kit_r2_worktree"
 app_settings_root="$tmp/settings/appsome"
 kit_settings_root="$tmp/settings/kit"
-mkdir -p "$app_settings_root" "$kit_settings_root"
+mkdir -p "$app_settings_root/.kent" "$kit_settings_root"
 export KENT_MCP_APP_SETTINGS_ROOT="$app_settings_root"
 export KENT_MCP_KIT_SETTINGS_ROOT="$kit_settings_root"
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[adapters]
+figma_api_server = ".kent/adapters/mcp/renamed-design-provider"
+
+[mcp_servers]
+"figma-api" = ".kent/adapters/mcp/renamed-design-provider"
+TOML
 call_count_file="$tmp/mcporter-calls"
 : >"$call_count_file"
 : >"$home/.kent/mcp-protocol.jsonl"
@@ -485,6 +597,7 @@ run_r2_adapter() {
       MCPORTER_STDERR_FILE="${MCPORTER_STDERR_FILE:-}" \
       MCPORTER_EXIT_CODE="${MCPORTER_EXIT_CODE:-0}" \
       MCPORTER_CALL_COUNT_FILE="$call_count_file" \
+      KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS="${KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS:-}" \
       KENT_MCP_KIT_WORKSPACE="$kit_r2_worktree" \
       KENT_TASK_ID= \
       "$@"
@@ -580,38 +693,6 @@ write_hash_tokens_fixture() {
 
 args_log="$tmp/call-args"
 "$call_adapter" --self-test
-
-figma_calls_before="$(wc -l <"$call_count_file" | tr -d '[:space:]')"
-test "$figma_calls_before" = 0
-if run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
-  --allow-mutate \
-  >"$tmp/app-missing-figma-call.out" \
-  2>"$tmp/app-missing-figma-call.err"; then
-  echo "Appsome MCP call accepted a missing bound Figma server" >&2
-  exit 1
-fi
-grep -F 'mcp_project_server_missing: appsome figma-api server unavailable' \
-  "$tmp/app-missing-figma-call.err" >/dev/null
-test ! -s "$tmp/app-missing-figma-call.out"
-test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" \
-  = "$figma_calls_before"
-
-figma_cache="$r2_worktree/build/mcp-cache/figma-api-schema.json"
-mkdir -p "$(dirname "$figma_cache")"
-printf '%s\n' '{"tools":[{"name":"stale-product-tool"}]}' >"$figma_cache"
-if run_r2_adapter "$args_log" "$list_adapter" figma-api --schema \
-  >"$tmp/app-missing-figma-list.out" \
-  2>"$tmp/app-missing-figma-list.err"; then
-  echo "Appsome MCP list used a cache despite a missing bound Figma server" >&2
-  exit 1
-fi
-grep -F 'mcp_project_server_missing: appsome figma-api server unavailable' \
-  "$tmp/app-missing-figma-list.err" >/dev/null
-test ! -s "$tmp/app-missing-figma-list.out"
-test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" \
-  = "$figma_calls_before"
-rm "$figma_cache"
-rmdir "$r2_worktree/build/mcp-cache" "$r2_worktree/build"
 
 run_adapter "$args_log" "$call_adapter" example.inspect --allow-mutate >/dev/null
 grep -Fx -- "--config" "$args_log" >/dev/null
@@ -1414,6 +1495,194 @@ jq -e '.assertion == "passed" and .assertionResults == ["passed"]' \
 jq -e '.action == "unknown"' "$tmp/positive-with-contradictory-error.out" >/dev/null
 
 echo r2 >"$home/.kent/mcp-mode"
+# The bound project profile owns the Figma server path even when generic
+# Settings and workspace filename conventions would also find launchers.
+figma_server="$app_settings_root/.kent/adapters/mcp/renamed-design-provider"
+conventional_figma_server="$app_settings_root/.kent/adapters/mcp/figma-api-server.sh"
+workspace_figma_server="$main/.kent/adapters/mcp/servers/figma-api"
+mkdir -p "$(dirname "$figma_server")" "$(dirname "$workspace_figma_server")"
+for server_path in "$figma_server" "$workspace_figma_server" "$conventional_figma_server"; do
+  cat >"$server_path" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  chmod +x "$server_path"
+done
+foreign_figma_server="$tmp/foreign-design-provider"
+cat >"$foreign_figma_server" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+chmod +x "$foreign_figma_server"
+ln -s "$foreign_figma_server" \
+  "$app_settings_root/.kent/adapters/mcp/foreign-design-provider"
+
+figma_call_invocation="$(new_r2_invocation)"
+figma_call_id="$(jq -er '.result.invocation_id' <<<"$figma_call_invocation")"
+run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
+  --allow-mutate --standalone-binding "$standalone_binding" \
+  --invocation-id "$figma_call_id" >"$tmp/figma-profile-call.out"
+grep -Fx -- "$figma_server" "$args_log" >/dev/null
+
+figma_list_invocation="$(new_r2_invocation)"
+figma_list_id="$(jq -er '.result.invocation_id' <<<"$figma_list_invocation")"
+run_r2_adapter "$args_log" "$list_adapter" figma-api --schema \
+  --standalone-binding "$standalone_binding" \
+  --invocation-id "$figma_list_id" >"$tmp/figma-profile-list.out"
+grep -Fx -- "$figma_server" "$args_log" >/dev/null
+
+# Retained profiles may still declare the launcher only under the exact legacy
+# adapter key; project that one declaration until Settings performs migration.
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[adapters]
+figma_api_server = ".kent/adapters/mcp/renamed-design-provider"
+TOML
+legacy_figma_invocation="$(new_r2_invocation)"
+legacy_figma_id="$(jq -er '.result.invocation_id' <<<"$legacy_figma_invocation")"
+run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
+  --allow-mutate --standalone-binding "$standalone_binding" \
+  --invocation-id "$legacy_figma_id" >"$tmp/figma-legacy-profile-call.out"
+grep -Fx -- "$figma_server" "$args_log" >/dev/null
+
+assert_invalid_figma_mapping() {
+  local label="$1"
+  local toml_value="$2"
+  local action="$3"
+  local before invocation invocation_id output error
+
+  cat >"$app_settings_root/.kent/workflow-profile.toml" <<TOML
+[mcp_servers]
+"figma-api" = $toml_value
+TOML
+  before="$(wc -l <"$call_count_file" | tr -d '[:space:]')"
+  invocation="$(new_r2_invocation)"
+  invocation_id="$(jq -er '.result.invocation_id' <<<"$invocation")"
+  output="$tmp/invalid-figma-$label-$action.out"
+  error="$tmp/invalid-figma-$label-$action.err"
+  if [[ "$action" == call ]]; then
+    expect_exit 2 run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
+      --allow-mutate --standalone-binding "$standalone_binding" \
+      --invocation-id "$invocation_id" >"$output" 2>"$error"
+  else
+    expect_exit 2 run_r2_adapter "$args_log" "$list_adapter" figma-api --schema \
+      --standalone-binding "$standalone_binding" \
+      --invocation-id "$invocation_id" >"$output" 2>"$error"
+  fi
+  if [[ "$toml_value" == 7 ]]; then
+    grep -F 'mcp_project_memory_invalid_response: MCP server declarations invalid' \
+      "$error" >/dev/null
+  else
+    grep -F 'mcp_project_server_mapping_invalid: declared MCP server mapping is invalid' \
+      "$error" >/dev/null
+  fi
+  test ! -s "$output"
+  test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" = "$before"
+  if grep -Fx -- "$workspace_figma_server" "$args_log" >/dev/null; then
+    echo "Appsome MCP selected an unbound workspace Figma executable" >&2
+    exit 1
+  fi
+}
+
+# Missing targets, malformed values, and path escapes fail before mcporter; a
+# same-named workspace executable must never become a fallback.
+for invalid_mapping in \
+  '".kent/adapters/mcp/missing-design-provider"' \
+  '7' \
+  '".kent/adapters/mcp/../../../../tmp/foreign-provider"' \
+  '".kent/adapters/mcp/foreign-design-provider"'; do
+  mapping_label="$(printf '%s' "$invalid_mapping" | tr -cd '[:alnum:]' | cut -c1-16)"
+  assert_invalid_figma_mapping "$mapping_label" "$invalid_mapping" call
+  assert_invalid_figma_mapping "$mapping_label" "$invalid_mapping" list
+done
+
+# A missing declaration or a retained façade without the optional projection
+# must not fall through to the workspace server, mcporter config, or cache.
+assert_figma_unavailable() {
+  local label="$1"
+  local omit_projection="$2"
+  local action="$3"
+  local before invocation invocation_id output error
+
+  before="$(wc -l <"$call_count_file" | tr -d '[:space:]')"
+  cp "$args_log" "$tmp/$label-$action-args.before"
+  invocation="$(new_r2_invocation)"
+  invocation_id="$(jq -er '.result.invocation_id' <<<"$invocation")"
+  output="$tmp/$label-$action.out"
+  error="$tmp/$label-$action.err"
+  if [[ "$action" == call ]]; then
+    if [[ "$omit_projection" == true ]]; then
+      KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS=1 expect_exit 2 \
+        run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
+        --allow-mutate --standalone-binding "$standalone_binding" \
+        --invocation-id "$invocation_id" >"$output" 2>"$error"
+    else
+      expect_exit 2 run_r2_adapter "$args_log" "$call_adapter" figma-api.inspect \
+        --allow-mutate --standalone-binding "$standalone_binding" \
+        --invocation-id "$invocation_id" >"$output" 2>"$error"
+    fi
+  else
+    if [[ "$omit_projection" == true ]]; then
+      KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS=1 expect_exit 2 \
+        run_r2_adapter "$args_log" "$list_adapter" figma-api --schema \
+        --standalone-binding "$standalone_binding" \
+        --invocation-id "$invocation_id" >"$output" 2>"$error"
+    else
+      expect_exit 2 run_r2_adapter "$args_log" "$list_adapter" figma-api --schema \
+        --standalone-binding "$standalone_binding" \
+        --invocation-id "$invocation_id" >"$output" 2>"$error"
+    fi
+  fi
+  if [[ "$omit_projection" == true ]]; then
+    grep -F 'mcp_project_server_declarations_unavailable: bound resolver omitted MCP declarations' \
+      "$error" >/dev/null
+  else
+    grep -F 'mcp_project_server_unavailable: authoritative Appsome Figma launcher missing' \
+      "$error" >/dev/null
+  fi
+  test ! -s "$output"
+  test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" = "$before"
+  cmp "$tmp/$label-$action-args.before" "$args_log"
+}
+
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[adapters]
+mcp_policy = ".kent/adapters/mcp/policy"
+TOML
+assert_figma_unavailable "missing-figma-declaration" false call
+assert_figma_unavailable "missing-figma-declaration" false list
+
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[mcp_servers]
+"figma-api" = ".kent/adapters/mcp/renamed-design-provider"
+TOML
+assert_figma_unavailable "retained-facade-no-projection" true call
+assert_figma_unavailable "retained-facade-no-projection" true list
+
+# A retained façade also must not route a declared generic launcher through a
+# conventional Settings file or mcporter config when its declaration is absent.
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[mcp_servers]
+custom = ".kent/adapters/mcp/servers/custom"
+TOML
+old_custom_before="$(wc -l <"$call_count_file" | tr -d '[:space:]')"
+cp "$args_log" "$tmp/retained-facade-custom-args.before"
+old_custom_invocation="$(new_r2_invocation)"
+old_custom_id="$(jq -er '.result.invocation_id' <<<"$old_custom_invocation")"
+KENT_MCP_OMIT_MCP_SERVER_DECLARATIONS=1 expect_exit 2 run_r2_adapter \
+  "$args_log" "$call_adapter" custom.inspect \
+  --standalone-binding "$standalone_binding" --invocation-id "$old_custom_id" \
+  >"$tmp/retained-facade-custom.out" 2>"$tmp/retained-facade-custom.err"
+grep -F 'mcp_project_server_declarations_unavailable: bound resolver omitted MCP declarations' \
+  "$tmp/retained-facade-custom.err" >/dev/null
+test ! -s "$tmp/retained-facade-custom.out"
+test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" = "$old_custom_before"
+cmp "$tmp/retained-facade-custom-args.before" "$args_log"
+
+cat >"$app_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[adapters]
+mcp_policy = ".kent/adapters/mcp/policy"
+TOML
+
 # Caller instructions and graph artifacts are not storage authority. The real
 # installed-core/receipt boundary is exercised by test_project_memory.py; this
 # wire fixture ensures wrappers do not add their own source-admission gate.
@@ -1823,6 +2092,32 @@ MCPORTER_FIXTURE_FILE="$tmp/kit-mcp-schema.json" \
 cmp -s "$tmp/kit-mcp-schema.json" "$tmp/kit-mcp-list.out"
 test -f "$kit_list_finished"
 jq -e '.permitted_metadata.tool == "list-schema"' "$kit_list_finished" >/dev/null
+
+# An explicit launcher in the bound Kit profile must take precedence over
+# the working conventional launcher exercised above.
+mkdir -p "$kit_settings_root/.kent"
+cat >"$kit_settings_root/.kent/workflow-profile.toml" <<'TOML'
+[mcp_servers]
+custom = ".kent/adapters/mcp/missing-custom"
+TOML
+for action in call list; do
+  kit_before="$(wc -l <"$call_count_file" | tr -d '[:space:]')"
+  kit_explicit_invocation="$(new_r2_invocation "$kit_r2_worktree" "$kit_standalone_binding")"
+  kit_explicit_id="$(jq -er '.result.invocation_id' <<<"$kit_explicit_invocation")"
+  if [[ "$action" == call ]]; then
+    kit_arguments=("$call_adapter" custom.inspect --allow-mutate)
+  else
+    kit_arguments=("$list_adapter" custom --schema)
+  fi
+  KENT_MCP_WORKSPACE="$kit_r2_worktree" MCPORTER_FIXTURE_FILE="$tmp/kit-mcp-schema.json" \
+    expect_exit 2 run_r2_adapter "$args_log" "${kit_arguments[@]}" \
+    --standalone-binding "$kit_standalone_binding" --invocation-id "$kit_explicit_id" \
+    >"$tmp/kit-missing-mcp.$action.out" 2>"$tmp/kit-missing-mcp.$action.err"
+  grep -F 'mcp_project_server_mapping_invalid: declared MCP server mapping is invalid' \
+    "$tmp/kit-missing-mcp.$action.err" >/dev/null
+  test ! -s "$tmp/kit-missing-mcp.$action.out"
+  test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" = "$kit_before"
+done
 
 kit_r2_requests="$tmp/kit-r2-requests.jsonl"
 sed -n "$((kit_trace_start + 1)),$ p" "$home/.kent/mcp-protocol.jsonl" \

@@ -17,13 +17,13 @@ import tempfile
 SCHEMA = "ordinary-r2-install-manifest-v1"
 SOURCE_DIGESTS = {
     "templates/project/workflow-project-memory":
-        "e4c51b78936c27e805b77e8527b9d73da1124034daeb2a79ac4b86895048b053",
+        "70a8ee47a1a75553c84688c4a87cd2f7b1acd5edb4ecbf615f4061aca1a89c74",
     "adapters/mcp/mcp-common.sh":
         "a99e8825f7c2d6ae36b496e79fc82f5e310e79fd8cf90dd5d7ff50705ce4c9ec",
     "adapters/mcp/kent-mcp-call":
-        "dbeb7b203b585b31d88f29586285e86f6d7faec06446eccbc6b94119b5b8642b",
+        "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c",
     "adapters/mcp/kent-mcp-list":
-        "894c264145a2c3e45ef7e94743dcf803daf49668f9ec86e55de0f92f5b4c2c98",
+        "0c7ad406ce1350c5de30de5f67d4db94d3098dd372e5884cf41ee42f913a4f02",
     "adapters/ordinary-r2/profile_source.py":
         "6c9d5404ab23037664847809ea825dc6607a6c9970edf0e0bee453238a29f5bc",
 }

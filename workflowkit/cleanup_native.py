@@ -2205,6 +2205,75 @@ class NativeCleanupBackend:
         return _clean_path(root, "R2 root")
 
     @staticmethod
+    def _receipted_inline_memory_root(
+        primary: Path, *, project_id: str, workspace_id: str,
+    ) -> Path:
+        """Resolve a rootless inline profile without changing the cleanup selector."""
+        try:
+            operations._native_project_id(project_id, "cleanup project")
+            profile_path = primary / ".kent/workflow-profile.toml"
+            binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
+
+            def read(path: Path, label: str, *, private: bool) -> bytes:
+                return operations._read_source_record(
+                    path, label=label, maximum=operations.SOURCE_RECEIPT_BYTES_LIMIT, private=private,
+                )[1]
+
+            profile_raw = read(profile_path, "cleanup primary profile", private=False)
+            binding_raw = read(binding_path, "cleanup installation binding", private=True)
+            binding = operations._closed(
+                operations._source_json(binding_raw, "cleanup installation binding"),
+                {"schema", "project_id", "primary_root", "primary_workspace_id", "profile_sha256",
+                 "receipt_path", "receipt_sha256", "kit_root", "source_ref", "kit_ref",
+                 "ci_helper", "helper_bindings"},
+                "cleanup installation binding",
+            )
+            if (binding["schema"] != operations.SOURCE_BINDING_SCHEMA
+                    or binding["project_id"] != project_id
+                    or binding["primary_root"] != str(primary)
+                    or not workspace_id or binding["primary_workspace_id"] != workspace_id
+                    or binding["profile_sha256"] != operations.sha256_bytes(profile_raw)):
+                raise CleanupError("rootless cleanup profile differs from the native installation binding")
+            receipt_path = operations._source_canonical_path(binding["receipt_path"], "cleanup receipt path")
+            receipt_raw = read(receipt_path, "cleanup installation receipt", private=True)
+            if binding["receipt_sha256"] != operations.sha256_bytes(receipt_raw):
+                raise CleanupError("cleanup installation receipt digest differs")
+            receipt = operations._source_json(receipt_raw, "cleanup installation receipt")
+            kit_root = operations._source_canonical_root(binding["kit_root"], "cleanup Kit root")
+            operations.validate_runtime_v3_receipt(receipt, primary, kit_root)
+            memory = receipt["project_memory"]
+            expected = {key: memory[key] for key in ("project_key", "project_uid")} | {"mode": "r2"}
+            profile = tomllib.loads(profile_raw.decode("utf-8"))
+            if receipt["project_id"] != project_id or profile.get("project_memory") != expected:
+                raise CleanupError("rootless cleanup storage identity differs from the receipt")
+            entries = [row for row in receipt["files"]
+                       if row["root"] == str(primary) and row["relative_path"] == ".kent/workflow-profile.toml"]
+            if (len(entries) != 1 or entries[0]["sha256"] != binding["profile_sha256"]
+                    or entries[0]["byte_size"] != len(profile_raw)
+                    or entries[0]["mode"] & 0o111):
+                raise CleanupError("rootless cleanup profile differs from the published receipt")
+            root = operations._source_canonical_root(memory["root"], "cleanup R2 root")
+            if (read(profile_path, "cleanup primary profile", private=False) != profile_raw
+                    or read(binding_path, "cleanup installation binding", private=True) != binding_raw
+                    or read(receipt_path, "cleanup installation receipt", private=True) != receipt_raw):
+                raise CleanupError("rootless cleanup installation changed during resolution")
+            return root
+        except CleanupError:
+            raise
+        except (ValueError, OSError, operations.OperationError) as error:
+            raise CleanupError("rootless cleanup installation is unavailable or invalid") from error
+
+    def _cleanup_inline_root(
+        self, primary: Path, profile: Mapping[str, Any], *, project_id: str, workspace_id: str,
+    ) -> Path:
+        memory = profile.get("project_memory")
+        if isinstance(memory, dict) and set(memory) == {"project_key", "project_uid", "mode"}:
+            return self._receipted_inline_memory_root(
+                primary, project_id=project_id, workspace_id=workspace_id,
+            )
+        return self._inline_memory_root(profile)
+
+    @staticmethod
     def _external_memory_options(
         task_id: str, native_context: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
@@ -2220,6 +2289,7 @@ class NativeCleanupBackend:
     def _select_cleanup_memory(
         self, primary: Path, task_id: str, task_key: Any,
         *, native_context: Mapping[str, Any] | None = None,
+        project_id: str = "", workspace_id: str = "",
     ) -> tuple[Path, _ExternalMemoryBinding | None]:
         profile_path = primary / ".kent/workflow-profile.toml"
         profile_info = _check_path_components(profile_path, allow_missing_tree=True)
@@ -2227,7 +2297,9 @@ class NativeCleanupBackend:
             if not stat.S_ISREG(profile_info.st_mode):
                 raise CleanupError("protected primary Project profile is not a regular file")
             profile = self._read_inline_profile(profile_path)
-            root = self._inline_memory_root(profile)
+            root = self._cleanup_inline_root(
+                primary, profile, project_id=project_id, workspace_id=workspace_id,
+            )
             self._bind_inline_memory_adapter(primary, profile)
             return root, None
 
@@ -2819,10 +2891,14 @@ class NativeCleanupBackend:
         ]
         binding = None
         if history_operation is None:
-            memory_root, binding = self._select_cleanup_memory(primary, task_id, summary.get("short_id"))
+            memory_root, binding = self._select_cleanup_memory(
+                primary, task_id, summary.get("short_id"),
+                project_id=project_id, workspace_id=task["workspace_id"],
+            )
         else:
-            memory_root = self._inline_memory_root(
-                self._read_inline_profile(primary / ".kent/workflow-profile.toml"),
+            memory_root = self._cleanup_inline_root(
+                primary, self._read_inline_profile(primary / ".kent/workflow-profile.toml"),
+                project_id=project_id, workspace_id=task["workspace_id"],
             )
         protected_roots.append({
             "path": str(memory_root), "kind": "r2-storage",
@@ -3363,6 +3439,7 @@ class NativeCleanupBackend:
         workspace_incarnation = self._read_script_workspace_incarnation()
         root, binding = self._select_cleanup_memory(
             primary, identity["task_id"], identity.get("task_short_id"), native_context=native_context,
+            project_id=identity["project_id"], workspace_id=source.get("workspace_id", ""),
         )
         memory_options = (
             self._external_memory_options(identity["task_id"], native_context)
