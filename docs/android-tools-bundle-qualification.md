@@ -1,5 +1,18 @@
 # Clean Android lease qualification
 
+## Release selection
+
+The [latest stable Android tools release](https://github.com/OsomePteLtd/android-tools/releases/latest)
+is resolved during an explicit, separately qualified producer install or update.
+Record the selected release, asset and digest and keep that receipt for rollback.
+Kit has no Android tools release version setting. Adapter sync and command
+dispatch use local paths without resolving releases.
+
+Enroll the stable `android_tools` adapter key with a project-owned executable
+delegate. Keep the key in the required adapter list and path mapping, and omit it
+from `kit_managed_adapters`. The project owns selection and activation of the
+matched runtime, including any retained native routes.
+
 ## Clean native transport boundary
 
 The clean facade wraps the selector dump, Mobile version check and literal action
@@ -44,7 +57,8 @@ inspection PATH. This clean caller requires the qualified zipapp and rejects
 wheel console scripts. The existing legacy provider behavior is unchanged.
 
 Set `KIT_TEST_MCP_DEVICES_BINARY` to the local pinned Darwin binary to run
-the optional fake-SDK checks in `test_android_tools.py`. The process-group
+the optional fake-SDK checks in the producer's `tests/test_android_tools.py`.
+The process-group
 check demonstrates inheritance for the observed key operation with a
 synthetic nested child. Group absence alone does not prove that a process
 which starts a different session has exited, or that a guest-side command
