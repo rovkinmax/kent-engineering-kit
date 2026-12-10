@@ -92,6 +92,23 @@ Project-specific stdio servers may remain executable at
 `.kent/adapters/mcp/<server>-server.sh` path. Credentials and server-specific
 policy remain project-owned.
 
+For servers whose executable has a different name or location, the authenticated
+project Settings profile may declare `[mcp_servers]` entries mapping the exact
+mcporter server name to a relative executable path beneath
+`.kent/adapters/mcp`. A declared mapping is authoritative: malformed paths,
+missing files, non-executable files, or paths resolving outside that directory
+fail closed rather than selecting another workspace server. An undeclared
+server retains the existing project-local and mcporter-config resolution.
+
+For the retained Appsome profile only, `adapters.figma_api_server` is
+temporarily projected as the exact `mcp_servers["figma-api"]` declaration. If
+both keys exist, their paths must match. The projection is derived from the
+enrollment-bound profile only during MCP resolution and does not return the
+profile itself. Remove this bridge only after a separate, owner-authorized
+update of the ignored effective Settings profile; until then, a missing
+Appsome Figma launcher remains fail-closed with no workspace or mcporter
+fallback.
+
 Unknown non-mobile tools require `--allow-mutate` by default. A project may
 classify its own tools with executable `.kent/adapters/mcp/policy`; it receives
 `<server.tool>` and `action` and prints exactly `read-only`, `mutating`,

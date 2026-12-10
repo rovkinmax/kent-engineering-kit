@@ -1775,7 +1775,47 @@ class NativeCleanupTests(unittest.TestCase):
     def test_external_r2_cleanup_handoff(self):
         self._exercise_cleanup_handoff(external=True)
 
-    def _exercise_cleanup_handoff(self, *, external):
+    def test_receipted_inline_cleanup_handoff(self):
+        with mock.patch.object(Path, "home", return_value=self.root):
+            self._exercise_cleanup_handoff(external=False, rootless=True)
+
+    def _write_rootless_cleanup_binding(self, primary, root, project_id, workspace_id):
+        profile = primary / ".kent/workflow-profile.toml"
+        profile.write_text(
+            '[project_memory]\nmode = "r2"\nproject_key = "fixture"\nproject_uid = "fixture-uid"\n'
+            '[commands]\nproject_memory = ".kent/scripts/workflow-project-memory"\n',
+        )
+        profile_raw = profile.read_bytes()
+        profile_digest = hashlib.sha256(profile_raw).hexdigest()
+        receipt = canonical_bytes({
+            "schema": "delivery-runtime-publication-v3",
+            "policy": "delivery_reliability_project_content_v1",
+            "project_id": project_id, "workflow_id": WORKFLOW,
+            "source_commit": "a" * 40, "kit_commit": "b" * 40,
+            "runtime_roots": [str(primary)], "local_inputs": [],
+            "files": [{"root": str(primary), "relative_path": ".kent/workflow-profile.toml",
+                       "sha256": profile_digest, "byte_size": len(profile_raw), "mode": 0o644}],
+            "project_memory": {"root": str(root), "project_key": "fixture",
+                               "project_uid": "fixture-uid", "legacy_task_ids": []},
+        })
+        directory = self.root / ".kent/project-memory-bindings"
+        directory.parent.mkdir(mode=0o700, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        receipt_path = directory / f"{project_id}.receipt.json"
+        receipt_path.touch(mode=0o600)
+        receipt_path.write_bytes(receipt)
+        binding_path = directory / f"{project_id}.json"
+        binding_path.touch(mode=0o600)
+        binding_path.write_bytes(canonical_bytes({
+            "schema": operations.SOURCE_BINDING_SCHEMA, "project_id": project_id,
+            "primary_root": str(primary), "primary_workspace_id": workspace_id,
+            "profile_sha256": profile_digest, "receipt_path": str(receipt_path),
+            "receipt_sha256": hashlib.sha256(receipt).hexdigest(), "kit_root": str(primary),
+            "source_ref": "refs/heads/main", "kit_ref": "refs/heads/main",
+            "ci_helper": str(primary / "ci"), "helper_bindings": [],
+        }))
+
+    def _exercise_cleanup_handoff(self, *, external, rootless=False):
         task_root = self.root / "task-worktree"
         task_root.mkdir()
         (self.persistence / f"projects/{PROJECT}/sessions").mkdir(parents=True)
@@ -1786,7 +1826,9 @@ class NativeCleanupTests(unittest.TestCase):
         adapter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         adapter.chmod(0o755)
         profile = self.project_root / ".kent/workflow-profile.toml"
-        if not external:
+        if rootless:
+            self._write_rootless_cleanup_binding(self.project_root, r2_root, PROJECT, "workspace-1")
+        elif not external:
             profile.write_text(
                 f'[project_memory]\nroot = "{r2_root}"\n'
                 '[commands]\nproject_memory = ".kent/scripts/workflow-project-memory"\n',
@@ -1825,7 +1867,7 @@ class NativeCleanupTests(unittest.TestCase):
             },
             "status": {"native_state": "active"},
             "worktree_path": str(task_root),
-            "source_workspace": {"root_path": str(self.project_root)},
+            "source_workspace": {"root_path": str(self.project_root), "workspace_id": "workspace-1"},
         }
         head_oid, base_oid = "a" * 40, "b" * 40
         provider_pr = {
@@ -2576,6 +2618,17 @@ class NativeCleanupTests(unittest.TestCase):
             mock.patch.object(backend, "_github_repository", return_value="org/repo"),
         ):
             finite = backend.inspect_history(request)
+            victim_profile = victim_primary / ".kent/workflow-profile.toml"
+            legacy_profile = victim_profile.read_bytes()
+            self._write_rootless_cleanup_binding(victim_primary, victim_r2, victim_project, victim_workspace)
+            with mock.patch.object(Path, "home", return_value=self.root):
+                self.assertEqual(backend.inspect_history(request).raw, finite.raw)
+            with mock.patch.object(
+                backend, "_receipted_inline_memory_root",
+                side_effect=AssertionError("recorded inventory must not re-resolve storage"),
+            ):
+                backend.revalidate(finite.inventories[0].value)
+            victim_profile.write_bytes(legacy_profile)
             legacy_request = {
                 key: value for key, value in request.items()
                 if key != "owned_containers"

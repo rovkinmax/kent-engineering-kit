@@ -15,9 +15,30 @@ import sys
 import tempfile
 import unittest
 import py_compile
+import runpy
 from unittest import mock
 
 import workflowkit.operations as operations
+
+
+class ReceiptedMemoryProjectionTests(unittest.TestCase):
+    def test_rootless_intent_cannot_retarget_receipted_memory(self):
+        inspector = Path(__file__).resolve().parents[1] / "scripts/inspect-delivery-source"
+        matches = runpy.run_path(str(inspector))["matches_receipted_memory"]
+        identity = {"mode": "r2", "project_key": "kit", "project_uid": "fixture"}
+        receipt = {"root": "/machine/approved", "project_key": "kit",
+                   "project_uid": "fixture", "legacy_task_ids": ["retained-task"]}
+        original = receipt.copy()
+        self.assertTrue(matches(identity, receipt))
+        self.assertTrue(matches(identity | {"root": receipt["root"]}, receipt))
+        for wrong in (
+            None, identity | {"root": "/machine/other"},
+            identity | {"project_uid": "other"}, identity | {"project_key": "other"},
+            identity | {"mode": "legacy"}, identity | {"legacy_task_ids": []},
+        ):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(matches(wrong, receipt))
+        self.assertEqual(receipt, original)
 
 
 class SourceOnlyNativeIdentityTests(unittest.TestCase):
@@ -1754,6 +1775,32 @@ class DeliverySourceAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.produce(arguments)
 
+    def test_v3_producer_preserves_predecessor_storage_when_source_omits_root(self):
+        arguments = self.producer_fixture()
+        memory = self.receipt["project_memory"].copy()
+        self.assertTrue(memory["legacy_task_ids"])
+        before = self.binding_path.read_bytes(), self.receipt_path.read_bytes()
+        profile = self.project / ".kent/workflow-profile.toml"
+        root_line = f'root = "{memory["root"]}"\n'
+        original = profile.read_text()
+        self.assertIn(root_line, original)
+        profile.write_text(original.replace(root_line, "", 1))
+        self.commit(self.project)
+        arguments["source_commit"] = self.git(self.project, "rev-parse", "HEAD").strip()
+        self.git(self.project, "update-ref", arguments["source_ref"], arguments["source_commit"])
+        candidate = self.produce(arguments)
+        result = json.loads(Path(candidate["path"]).read_bytes())
+        self.assertEqual(result["project_memory"], memory)
+        self.assertEqual((self.binding_path.read_bytes(), self.receipt_path.read_bytes()), before)
+        self.assertEqual(
+            self.inspect(
+                receipt_path=candidate["path"], receipt_sha256=candidate["sha256"],
+                project_id=self.producer_project_id, workflow_id=FIXTURE_WORKFLOW,
+                ci_helper=self.ci_helper,
+                helper_bindings={str(self.adapter_link): str(self.adapter_target)},
+            )["status"], "admitted",
+        )
+
     def test_v3_producer_rejects_preimage_owner_and_memory_rebinding(self):
         arguments = self.producer_fixture()
         for change in (
@@ -1967,6 +2014,26 @@ class DeliverySourceAdmissionTests(unittest.TestCase):
                 self.assertEqual(inspection["status"], "admitted" if returncode == 0 else "blocked")
                 if reason is not None:
                     self.assertEqual(inspection["reason"], reason)
+
+    def test_inspector_admits_rootless_profile_with_unchanged_receipt_storage(self):
+        profile = self.project / ".kent/workflow-profile.toml"
+        memory = self.receipt["project_memory"].copy()
+        original = profile.read_text()
+        root_line = f'root = "{memory["root"]}"\n'
+        self.assertIn(root_line, original)
+        profile.write_text(original.replace(root_line, "", 1))
+        self.commit(self.project)
+        self.receipt["source_commit"] = self.git(self.project, "rev-parse", "HEAD").strip()
+        self.git(self.project, "update-ref", "refs/remotes/origin/main",
+                 self.receipt["source_commit"])
+        entry = next(item for item in self.receipt["files"]
+                     if item["root"] == str(self.project)
+                     and item["relative_path"] == ".kent/workflow-profile.toml")
+        raw = profile.read_bytes()
+        entry.update(sha256=hashlib.sha256(raw).hexdigest(), byte_size=len(raw))
+        self.pin()
+        self.assertEqual(self.inspect()["status"], "admitted")
+        self.assertEqual(self.receipt["project_memory"], memory)
 
     def add_local_instruction(self):
         """Publish only an ignore rule; the instruction stays outside Git."""
@@ -2728,6 +2795,24 @@ class DeliverySourceAdmissionTests(unittest.TestCase):
             extra={"task_locator": "task-native"})
         self.assertEqual(located.returncode, 0, located.stderr)
         self.assertEqual(json.loads(located.stdout)["result"]["mode"], "r2")
+
+    def test_strict_adapter_resolves_existing_task_with_rootless_source(self):
+        self.native_adapter_fixture()
+        self.initialize_memory_task(
+            "OSM-130", "task-uid",
+            [{"namespace": "kent", "project_id": "project-test", "task_id": "task-native"}],
+        )
+        before = self.adapter_call("workflow", "resolve-task")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        profile = self.project / ".kent/workflow-profile.toml"
+        root_line = f'root = "{self.memory_root}"\n'
+        original = profile.read_text()
+        self.assertIn(root_line, original)
+        profile.write_text(original.replace(root_line, "", 1))
+        self.repin_native_sources()
+        after = self.adapter_call("workflow", "resolve-task")
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(json.loads(after.stdout)["result"], json.loads(before.stdout)["result"])
 
     def test_native_ingress_preserves_verified_immutable_intake_source(self):
         self.native_adapter_fixture()

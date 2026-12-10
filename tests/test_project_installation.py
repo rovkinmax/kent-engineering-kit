@@ -81,7 +81,8 @@ class ProjectInstallationTests(unittest.TestCase):
             '[policies]\ndelivery_reliability = "v1"\n'
             '[commands]\nproject_memory = ".kent/scripts/workflow-project-memory"\n'
             '[project_memory]\nmode = "r2"\n'
-            + "".join(f"{key} = {json.dumps(value)}\n" for key, value in memory.items()))
+            + "".join(f"{key} = {json.dumps(value)}\n" for key, value in memory.items()
+                      if key != "root"))
         project_id = "project-22222222-2222-4222-8222-222222222222"
         workflow = "22222222-2222-4222-8222-222222222222"
         binary = home / ".kent/bin"
@@ -151,6 +152,7 @@ import importlib.machinery, importlib.util, json, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from workflowkit import operations as op, project_install as install
+from workflowkit.cleanup_native import NativeCleanupBackend
 args = json.loads(sys.argv[2])
 home, primary, kit = Path.home(), Path(args["primary_root"]), Path(args["kit_root"])
 records = [home / ".kent/project-memory-bindings", home / ".kent/project-memory-installations"]
@@ -162,13 +164,19 @@ assert receipt["project_memory"] == args["project_memory"]
 assert receipt["source_commit"] == args["source_commit"] and receipt["kit_commit"] == args["kit_commit"]
 assert not any(path.exists() for path in records) and not Path(args["project_memory"]["root"]).exists()
 assert op._git(primary, "status", "--porcelain") == op._git(kit, "status", "--porcelain") == ""
+def invoke(*arguments):
+    return subprocess.run(["bash", str(kit / "scripts/install"), "project", *arguments],
+                          capture_output=True, text=True, timeout=60)
 def public(*arguments):
-    result = subprocess.run(["bash", str(kit / "scripts/install"), "project", *arguments],
-                            capture_output=True, text=True, timeout=60)
+    result = invoke(*arguments)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
-plan = public("preview", "--project", str(primary), "--workflow", args["receipt_workflow_id"],
-              "--source-ref", args["source_ref"], "--kit-ref", args["kit_ref"])
+preview = ("preview", "--project", str(primary), "--workflow", args["receipt_workflow_id"],
+           "--source-ref", args["source_ref"], "--kit-ref", args["kit_ref"])
+missing = invoke(*preview)
+assert missing.returncode != 0 and "explicit --r2-root" in missing.stderr, missing
+plan = public(*preview, "--r2-root", args["project_memory"]["root"])
+assert plan["r2_root"] == args["project_memory"]["root"]
 assert plan["receipt"] == receipt and not plan["ci_helper_observation"]["matches_publication"]
 aliases = [Path(args["ci_helper"]), Path(args["helper_bindings"][0]["link"])]
 before = [path.readlink() for path in aliases]
@@ -180,6 +188,38 @@ result = public("apply", "--plan", str(plan_path), "--expect-plan-sha256", diges
                 "--confirm", args["project_id"])
 assert result == {"status": "installed", "storage_registered": True, "source_admitted": False, "qualified": False}
 install.readback(plan)
+cleanup = NativeCleanupBackend.__new__(NativeCleanupBackend)
+project_id, workspace_id = args["project_id"], args["primary_workspace_id"]
+root, selector = cleanup._select_cleanup_memory(
+    primary, "fixture-task", "FIX-1", project_id=project_id, workspace_id=workspace_id,
+)
+assert root == Path(args["project_memory"]["root"]) and selector is None
+assert cleanup.memory_adapter == primary / ".kent/scripts/workflow-project-memory"
+profile_path = primary / ".kent/workflow-profile.toml"
+profile_bytes = profile_path.read_bytes()
+assert cleanup._cleanup_inline_root(
+    primary, cleanup._read_inline_profile(profile_path),
+    project_id=project_id, workspace_id=workspace_id,
+) == root
+try:
+    cleanup._select_cleanup_memory(
+        primary, "fixture-task", "FIX-1", project_id=project_id, workspace_id="foreign-workspace",
+    )
+except Exception as error:
+    assert "profile differs from the native installation binding" in str(error), str(error)
+else:
+    raise AssertionError("foreign workspace must not resolve a cleanup root")
+try:
+    profile_path.write_bytes(profile_bytes + bytes([10]))
+    cleanup._select_cleanup_memory(
+        primary, "fixture-task", "FIX-1", project_id=project_id, workspace_id=workspace_id,
+    )
+except Exception as error:
+    assert "profile differs from the native installation binding" in str(error), str(error)
+else:
+    raise AssertionError("changed raw profile must not resolve a cleanup root")
+finally:
+    profile_path.write_bytes(profile_bytes)
 loader = importlib.machinery.SourceFileLoader("fixture_strict_inspector", str(kit / "scripts/inspect-delivery-source"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 inspector = importlib.util.module_from_spec(spec)

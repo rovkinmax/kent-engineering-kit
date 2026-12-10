@@ -2063,7 +2063,6 @@ def _prepare_runtime_publication_v3(
             if os.path.lexists(binding_path) else None
         )
         memory, local_inputs = initial_memory, []
-    expected_memory = {name: memory[name] for name in ('root', 'project_key', 'project_uid')}
     primary, project_common = repository(primary)
     kit, kit_common = repository(kit)
     require(isinstance(helper_bindings, list) and len(helper_bindings) <= 64,
@@ -2155,7 +2154,7 @@ def _prepare_runtime_publication_v3(
                 'shared project/Kit infrastructure publication differs')
     new_profile_raw = read(primary / '.kent/workflow-profile.toml')[0]
     new_profile = tomllib.loads(new_profile_raw.decode('utf-8'))
-    require(new_profile.get('project_memory') == {**expected_memory, 'mode': 'r2'}
+    require(namespace['matches_receipted_memory'](new_profile.get('project_memory'), memory)
             and new_profile.get('policies', {}).get('delivery_reliability') == 'v1',
             'candidate memory or policy identity differs')
     primary_names = next(expected for root, expected, _, _ in projections if root == primary)
@@ -2279,8 +2278,7 @@ def _runtime_publication_predecessor(
             and not old_entries[0]['mode'] & 0o100, 'predecessor profile binding differs')
     old_config = tomllib.loads(old_raw.decode('utf-8')).get('project_memory')
     memory = prior['project_memory']
-    expected_memory = {name: memory[name] for name in ('root', 'project_key', 'project_uid')}
-    require(old_config == {**expected_memory, 'mode': 'r2'}, 'predecessor memory identity differs')
+    require(namespace['matches_receipted_memory'](old_config, memory), 'predecessor memory identity differs')
     return binding_raw, receipt_raw, binding, prior
 
 

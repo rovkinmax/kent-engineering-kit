@@ -53,6 +53,13 @@ Preview reads native state and source and writes only canonical JSON to stdout:
   --kit-ref refs/remotes/origin/main
 ```
 
+For a profile that omits `project_memory.root` (including the Kit self-profile),
+add `--r2-root /absolute/approved/storage` to the preview. The canonical root
+is included in both the reviewed plan and the installation receipt. Profiles
+with an inline root do not accept an override. Do not use fresh installation
+to replace a populated installation: publish the rootless source against its
+reviewed predecessor receipt, preserving the exact storage projection.
+
 Save these exact bytes in a regular owner-only file in an owned 0700 directory
 outside source checkouts. Review the plan and its SHA-256, then obtain the
 applicable installation authorization. Apply requires those immutable bytes,

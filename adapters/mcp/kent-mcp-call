@@ -577,6 +577,10 @@ elif project_server_cmd="$(resolve_project_server_command "$root" "$server")"; t
   config_display="project-stdio:$project_server_cmd"
   cmd+=(call --stdio "$project_server_cmd" "${project_server_args[@]}" "$tool" "${args[@]}")
 else
+  resolver_status=$?
+  if [[ "$resolver_status" -ne 1 ]]; then
+    exit "$resolver_status"
+  fi
   [[ -z "$config" ]] || cmd+=(--config "$config")
   cmd+=(--root "$root" call "$target" "${args[@]}")
 fi

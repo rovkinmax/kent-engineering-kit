@@ -3,10 +3,11 @@
 This reference explains how a new or resumed Session reconstructs the current
 Task contract without treating model memory, a copied summary, or a file path as
 authority. The approved R2 store is independent of Git and worktree lifetime.
-Use only the absolute `project_memory.root` selected for the approved
-deployment. It must remain outside the checkout. This reference does not
-choose a universal machine-specific path, and a profile entry alone does not
-mean that the root or installed adapter is ready.
+Resolve the Task's storage through its qualified installed adapter and the
+bound installation receipt. The effective R2 root is absolute and outside
+the checkout; the source profile may omit it. An inline path alone does not
+prove the installation or the Task's storage identity. If the qualified
+binding cannot be resolved, block rather than infer a root or fall back.
 
 For an approved fresh project with zero native Tasks, use the existing
 [installer project procedure](../../../docs/OPERATIONS.md#install-a-fresh-r2-project).

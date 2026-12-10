@@ -371,6 +371,19 @@ def absolute_binding(value):
     return Path(value)
 
 
+def receipted_config(declaration, memory):
+    """Resolve committed storage intent only against a verified receipt."""
+    identity = {
+        "mode": "r2",
+        "project_key": memory["project_key"],
+        "project_uid": memory["project_uid"],
+    }
+    effective = identity | {"root": memory["root"]}
+    if declaration != identity and declaration != effective:
+        raise ValueError("cutover memory configuration differs")
+    return effective
+
+
 def installation_records(project_id, primary, primary_workspace_id=None):
     profile_path = primary / ".kent/workflow-profile.toml"
     binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
@@ -403,13 +416,6 @@ def installation_records(project_id, primary, primary_workspace_id=None):
     if not isinstance(binding["profile_sha256"], str) or not SHA256_PATTERN.fullmatch(
             binding["profile_sha256"]):
         raise ValueError("invalid installed profile digest")
-    if not isinstance(config, dict) or set(config) != {
-            "root", "project_key", "project_uid", "mode"} or config["mode"] != "r2":
-        raise ValueError("installed R2 configuration incomplete")
-    absolute_binding(config["root"])
-    bootstrap_key(config["project_key"])
-    bootstrap_key(config["project_uid"])
-
     receipt_path = absolute_binding(binding["receipt_path"])
     kit_root = canonical_root(binding["kit_root"])
     if (not isinstance(binding["receipt_sha256"], str)
@@ -463,8 +469,8 @@ def installation_records(project_id, primary, primary_workspace_id=None):
         raise ValueError("published roots differ from installed bindings")
     memory = receipt["project_memory"]
     bootstrap_closed(memory, {"root", "project_key", "project_uid", "legacy_task_ids"})
-    if any(memory[name] != config[name] for name in ("root", "project_key", "project_uid")):
-        raise ValueError("cutover memory configuration differs")
+    declaration = config
+    config = receipted_config(declaration, memory)
     legacy = memory["legacy_task_ids"]
     if (not isinstance(legacy, list) or len(legacy) > MAX_SOURCE_FILES
             or any(not isinstance(item, str) for item in legacy)
@@ -479,6 +485,7 @@ def installation_records(project_id, primary, primary_workspace_id=None):
         "profile_sha256": binding["profile_sha256"], "receipt": receipt,
         "receipt_sha256": binding["receipt_sha256"], "kit_root": str(kit_root),
         "normalized_helpers": normalized_helpers, "config": config,
+        "memory_declaration": declaration,
     }
 
 
@@ -796,7 +803,8 @@ def confirm_source_binding(installation):
     profile_raw = record_bytes(
         None, Path(installation["primary_root"]) / ".kent/workflow-profile.toml",
         private=False, maximum=MAX_NATIVE_OUTPUT)
-    if tomllib.loads(profile_raw.decode("utf-8")).get("project_memory") != installation["config"]:
+    declaration = tomllib.loads(profile_raw.decode("utf-8")).get("project_memory")
+    if declaration != installation["memory_declaration"]:
         raise ValueError("primary storage configuration changed during admission")
 
 
@@ -997,10 +1005,7 @@ def admitted_native_store(core, primary, project_id, primary_workspace_id, summa
     profile_raw = record_bytes(core, profile_path, private=False)
     if len(profile_raw) > core.MAX_BYTES:
         raise ValueError("primary profile exceeds limit")
-    config = tomllib.loads(profile_raw.decode()).get("project_memory")
-    if (not isinstance(config, dict) or set(config) != {"root", "project_key", "project_uid", "mode"}
-            or config["mode"] != "r2" or config != expected["config"]):
-        raise ValueError("installed R2 configuration incomplete")
+    declaration = tomllib.loads(profile_raw.decode()).get("project_memory")
     receipt_raw = record_bytes(core, Path(binding["receipt_path"]),
                                maximum=MAX_RECEIPT_BYTES)
     if core._digest(receipt_raw) != binding["receipt_sha256"]:
@@ -1027,7 +1032,8 @@ def admitted_native_store(core, primary, project_id, primary_workspace_id, summa
     if not isinstance(memory, dict) or set(memory) != {
             "root", "project_key", "project_uid", "legacy_task_ids"}:
         raise ValueError("invalid cutover memory declaration")
-    if any(memory[key] != config[key] for key in ("root", "project_key", "project_uid")):
+    config = receipted_config(declaration, memory)
+    if config != expected["config"] or declaration != expected["memory_declaration"]:
         raise ValueError("cutover configuration differs")
     legacy = memory["legacy_task_ids"]
     if (not isinstance(legacy, list) or len(legacy) > 256
