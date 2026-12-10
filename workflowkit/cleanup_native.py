@@ -59,7 +59,6 @@ from .cleanup import (
 
 
 _TASK_PREFIXED = re.compile(r"task-[0-9a-f-]{36}\Z")
-_PROJECT_PREFIXED = re.compile(r"project-[0-9a-f-]{36}\Z")
 _MAX_NATIVE_OUTPUT = 1024 * 1024
 _MAX_MEMORY_OUTPUT = MAX_INVENTORY_BYTES + 65_536
 _MAX_NATIVE_SESSIONS = 32_768
@@ -117,6 +116,13 @@ def _uuid4(value: Any, pattern: re.Pattern[str], label: str) -> str:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise CleanupError(f"{label} is invalid")
     return value
+
+
+def _observed_project(value: Any) -> str:
+    if isinstance(value, str) and not value.startswith("project-"):
+        value = "project-" + value
+    value = _uuid4(value, _PROJECT_ID, "native Project")
+    return operations._native_project_id(value, "native Project")
 
 
 def _current_node_uuid(value: str | bytes, label: str) -> str:
@@ -624,20 +630,20 @@ class NativeCleanupBackend:
 
     def _native_task(self, task_id: str, project_id: str) -> dict[str, Any]:
         row = _json_object(self._read([
-            "task", "show", task_id, "--project", project_id, "--json",
+            "task", "show", task_id, "--project", project_id.removeprefix("project-"), "--json",
         ]), "native Task read")
         summary = row.get("summary")
         status = row.get("status")
         if (
             not isinstance(summary, dict) or summary.get("id") != task_id
-            or summary.get("project_id") != project_id
+            or _observed_project(summary.get("project_id")) != project_id
             or not isinstance(status, dict)
             or not isinstance(status.get("native_state"), str)
             or not status["native_state"]
             or len(status["native_state"]) > 128
         ):
             raise CleanupError("native Task identity or state is incomplete")
-        return row
+        return {**row, "summary": {**summary, "project_id": project_id}}
 
     def _script_identity(self, native_context: Mapping[str, Any]) -> dict[str, Any]:
         context = dict(native_context)
@@ -650,12 +656,12 @@ class NativeCleanupBackend:
             native_read=self._delivery_native_read,
             return_details=True,
         )
-        identity = observed[0]
+        identity = {**observed[0], "project_id": _observed_project(observed[0]["project_id"])}
         if self._frozen_script_identity is not None and identity != self._frozen_script_identity:
             raise CleanupError("fresh native Script identity differs from the prepared Script")
         self._script_native_context = context
         self._frozen_script_identity = dict(identity)
-        self._identity, self._detail, self._graph = observed
+        self._identity, self._detail, self._graph = identity, observed[1], observed[2]
         return self._identity
 
     def _outside_script_identity(self, context: Mapping[str, Any]) -> dict[str, Any]:
@@ -743,11 +749,22 @@ class NativeCleanupBackend:
     def _delivery_native_read(self, root: Path, args: Sequence[str], *, structured=True):
         if root != self._script_workspace:
             raise CleanupError("native Script reader root differs")
+        if not structured and len(args) == 2 and args[0] == "project":
+            value = _json_object(self._read(["project", "--json", args[1]]), "native Script Project read")
+            if not isinstance(value.get("project_key"), str) or not value["project_key"]:
+                raise CleanupError("native Script Project key is missing")
+            return _observed_project(value.get("project_id")).removeprefix("project-")
         output = self._read(args)
         if not structured:
             value = output.decode("utf-8").strip()
             return value
-        return _json_object(output, "native Script read")
+        value = _json_object(output, "native Script read")
+        if list(args[:2]) == ["task", "show"] and isinstance(value.get("summary"), dict):
+            summary = value["summary"]
+            value = {**value, "summary": {
+                **summary, "project_id": _observed_project(summary.get("project_id")).removeprefix("project-"),
+            }}
+        return value
 
     def _session_snapshot(self, task_ids: Sequence[str] = ()) -> dict[str, Any]:
         task_ids = tuple(sorted(set(task_ids)))
@@ -1003,13 +1020,14 @@ class NativeCleanupBackend:
                     ("session_id", "project_id", "task_id", "parent_agent_session_id",
                      "previous_session_id", "artifact_relpath", "workspace_id",
                      "worktree_id"), row,
-                )) for row in sessions
+                )) | {"project_id": _observed_project(row[1])} for row in sessions
             ],
             "current_nodes": parsed_current_nodes,
             "tasks": [
                 {
                     **dict(zip(("task_id", "project_id", "workflow_id", "workspace_id",
                                 "worktree_id"), row)),
+                    "project_id": _observed_project(row[1]),
                     "workflow_id": (
                         str(uuid.UUID(bytes=bytes(row[2])))
                         if isinstance(row[2], (bytes, bytearray, memoryview))
@@ -1019,7 +1037,7 @@ class NativeCleanupBackend:
                 for row in tasks
             ],
             "workspaces": [
-                dict(zip(("workspace_id", "project_id", "path"), row))
+                dict(zip(("workspace_id", "project_id", "path"), row)) | {"project_id": _observed_project(row[1])}
                 for row in workspaces
             ],
             "worktrees": [
@@ -1058,7 +1076,10 @@ class NativeCleanupBackend:
         if (
             not isinstance(relative, str) or relative.startswith("/")
             or "\\" in relative or any(part in {"", ".", ".."} for part in relative.split("/"))
-            or relative != f"projects/{row['project_id']}/sessions/{row['session_id']}"
+            or relative not in {
+                f"projects/{project}/sessions/{row['session_id']}"
+                for project in (row["project_id"], row["project_id"].removeprefix("project-"))
+            }
         ):
             raise CleanupError("native Session artifact path is unsafe")
         root = Path(self.context["persistence_root"])
@@ -1419,7 +1440,7 @@ class NativeCleanupBackend:
     def _receipt_argv(self, body: str) -> list[str]:
         value = self._receipt_inventory.value
         return [str(self.kent), "task", "comment", "add", value["task_id"],
-                "--project", value["project_id"], "--author", "agent",
+                "--project", value["project_id"].removeprefix("project-"), "--author", "agent",
                 "--author-id", self._receipt_author_id, "--body", body]
 
     def _append_prepared_receipt(
@@ -1504,7 +1525,7 @@ class NativeCleanupBackend:
         }):
             _command_capacity([
                 str(self.kent), "task", "show", member_id,
-                "--project", value["project_id"], "--json",
+                "--project", value["project_id"].removeprefix("project-"), "--json",
             ], self.environment)
         _command_capacity([
             str(self.kent), "workflow", "graph", "inspect", value["workflow_id"], "--json",
@@ -1560,7 +1581,7 @@ class NativeCleanupBackend:
                 if key not in self._receipt_entries:
                     templates.append(self._receipt(stage, "worktree", index, disposition, proof))
             _command_capacity([
-                str(self.kent), "worktree", "delete", "--project", row["project_id"],
+                str(self.kent), "worktree", "delete", "--project", row["project_id"].removeprefix("project-"),
                 "--workspace", row["workspace_id"], "--force", "--json", row["worktree_id"],
             ], self.environment)
         size = sum(
@@ -1771,7 +1792,7 @@ class NativeCleanupBackend:
                 raise CleanupError("native managed worktree binding is missing or ambiguous")
             worktrees, workspaces = [], {}
             for worktree_id, workspace_id, path, row_project, primary in rows:
-                if row_project != project_id:
+                if _observed_project(row_project) != project_id:
                     raise CleanupError("native worktree belongs to another Project")
                 path = _clean_path(path, "managed worktree root")
                 primary = _clean_path(primary, "primary workspace root")
@@ -1782,7 +1803,7 @@ class NativeCleanupBackend:
                 })
                 workspaces[workspace_id] = {
                     "workspace_id": workspace_id,
-                    "project_id": row_project,
+                    "project_id": project_id,
                     "path": str(primary),
                 }
             if time.monotonic() > deadline:
@@ -1879,7 +1900,7 @@ class NativeCleanupBackend:
         self, task_id: str, detail: Mapping[str, Any],
     ) -> dict[str, Any] | None:
         summary = detail.get("summary")
-        project_id = summary.get("project_id") if isinstance(summary, dict) else None
+        project_id = _observed_project(summary.get("project_id")) if isinstance(summary, dict) else None
         workflow_id = summary.get("workflow_id") if isinstance(summary, dict) else None
         if (
             not isinstance(summary, dict) or summary.get("id") != task_id
@@ -3121,7 +3142,7 @@ class NativeCleanupBackend:
             if not existing:
                 code, _output, error = self.runner([
                     "task", "comment", "add", task_id,
-                    "--project", project_id, "--author", "agent", "--body", serialized,
+                    "--project", project_id.removeprefix("project-"), "--author", "agent", "--body", serialized,
                 ], cwd=self.workspace, timeout=20.0, output_limit=16_384)
                 if code:
                     raise CleanupError(
@@ -3287,10 +3308,10 @@ class NativeCleanupBackend:
         parts = relative.split("/") if isinstance(relative, str) else []
         if (
             len(parts) != 4 or parts[0] != "projects" or parts[2] != "sessions"
-            or _PROJECT_ID.fullmatch(parts[1]) is None
             or _SESSION_ID.fullmatch(parts[3]) is None
         ):
             raise CleanupError("native catalog Session exclusion path is unsafe")
+        _observed_project(parts[1])
         return Path(self.context["persistence_root"]) / relative
 
     def _verify_absent_historical_worktree(
@@ -4048,11 +4069,8 @@ class NativeCleanupBackend:
         if current:
             if len(current) != 1:
                 raise CleanupError("native Session identity is ambiguous")
-            observed_path, observed = self._session_path(current[0])
-            if (
-                observed_path.as_posix() != row["artifact_relpath"]
-                and f"projects/{row['project_id']}/sessions/{session_id}" != row["artifact_relpath"]
-            ):
+            _, observed = self._session_path(current[0])
+            if current[0]["artifact_relpath"] != row["artifact_relpath"]:
                 raise CleanupError("native Session path changed before deletion")
             if observed is not None and (observed.st_dev, observed.st_ino) != (
                 row["device"], row["inode"],
@@ -4294,7 +4312,7 @@ class NativeCleanupBackend:
                 })
             ack_environment = self._prepare_receipt_append(ack_receipt)
         code, output, error = self.runner([
-            "worktree", "delete", "--project", row["project_id"],
+            "worktree", "delete", "--project", row["project_id"].removeprefix("project-"),
             "--workspace", row["workspace_id"], "--force", "--json",
             row["worktree_id"],
         ], cwd=self.workspace, timeout=300.0, output_limit=65_536)
