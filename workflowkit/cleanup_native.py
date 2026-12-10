@@ -22,9 +22,9 @@ import sys
 import time
 import tomllib
 import uuid
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from . import delivery, operations
+from . import delivery, kit_runtime, operations
 from .project_memory import KEY as _MEMORY_KEY, TOKEN as _MEMORY_TOKEN
 from .cleanup import (
     CleanupError,
@@ -2205,8 +2205,66 @@ class NativeCleanupBackend:
         return _clean_path(root, "R2 root")
 
     @staticmethod
+    def _historical_profile_preimage(
+        primary: Path, kit: Path, binding: Mapping[str, Any], receipt: Mapping[str, Any],
+        profile_raw: bytes,
+    ) -> tuple[bytes, Callable[[], None]]:
+        """Qualify the one published removal of an inline R2 root."""
+        profile_name = ".kent/workflow-profile.toml"
+
+        def git(path: Path, *args: str) -> str:
+            return kit_runtime._git(path, *args, maximum=4096).decode("utf-8").rstrip("\n")
+
+        source_ref = binding["source_ref"]
+        if (not isinstance(source_ref, str) or not source_ref.startswith(("refs/remotes/", "refs/tags/"))
+                or source_ref.endswith("/HEAD")):
+            raise CleanupError("historical cleanup publication ref is not explicit")
+        git(primary, "check-ref-format", source_ref)
+
+        def git_identity(path: Path) -> tuple[str, int, int, str]:
+            if git(path, "rev-parse", "--show-toplevel") != str(path):
+                raise CleanupError("historical cleanup checkout root differs")
+            common = operations._source_canonical_root(
+                git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                "historical cleanup Git common directory",
+            )
+            info = common.stat()
+            return str(common), info.st_dev, info.st_ino, git(path, "rev-parse", "--verify", "HEAD^{commit}")
+
+        current, historical = git_identity(primary), git_identity(kit)
+        if current[:3] != historical[:3] or historical[3] != receipt["kit_commit"] or primary == kit:
+            raise CleanupError("historical cleanup Git cohort differs from the receipt")
+        source_commit, head = receipt["source_commit"], current[3]
+        tip = git(primary, "rev-parse", "--verify", f"{source_ref}^{{commit}}")
+        git(primary, "merge-base", "--is-ancestor", source_commit, head)
+        git(primary, "merge-base", "--is-ancestor", head, tip)
+        old_raw, old_mode = kit_runtime._git_blob(primary, source_commit, profile_name)
+        head_raw, head_mode = kit_runtime._git_blob(primary, head, profile_name)
+        if old_mode != 0o644 or head_mode != 0o644 or len(old_raw) > 65_536 or head_raw != profile_raw:
+            raise CleanupError("historical cleanup profile differs from the published checkout")
+
+        old_lines, current_lines = old_raw.splitlines(keepends=True), profile_raw.splitlines(keepends=True)
+        index = next((i for i, (old, new) in enumerate(zip(old_lines, current_lines)) if old != new),
+                     len(current_lines))
+        if (len(old_lines) != len(current_lines) + 1
+                or re.match(rb"[ \t]*root[ \t]*=", old_lines[index]) is None
+                or old_lines[:index] + old_lines[index + 1:] != current_lines):
+            raise CleanupError("historical cleanup profile is not a single R2 root removal")
+        old_profile = tomllib.loads(old_raw.decode("utf-8"))
+        old_memory = old_profile.get("project_memory")
+        if (not isinstance(old_memory, dict) or old_memory.pop("root", None) != receipt["project_memory"]["root"]
+                or old_profile != tomllib.loads(profile_raw.decode("utf-8"))):
+            raise CleanupError("historical cleanup profile changes the receipted Project configuration")
+        def confirm_git() -> None:
+            if (git_identity(primary) != current or git_identity(kit) != historical
+                    or git(primary, "rev-parse", "--verify", f"{source_ref}^{{commit}}") != tip):
+                raise CleanupError("historical cleanup Git cohort changed during resolution")
+
+        return old_raw, confirm_git
+
+    @staticmethod
     def _receipted_inline_memory_root(
-        primary: Path, *, project_id: str, workspace_id: str,
+        primary: Path, *, project_id: str, workspace_id: str, allow_historical_v2: bool = False,
     ) -> Path:
         """Resolve a rootless inline profile without changing the cleanup selector."""
         try:
@@ -2214,13 +2272,15 @@ class NativeCleanupBackend:
             profile_path = primary / ".kent/workflow-profile.toml"
             binding_path = Path.home() / ".kent/project-memory-bindings" / f"{project_id}.json"
 
-            def read(path: Path, label: str, *, private: bool) -> bytes:
-                return operations._read_source_record(
+            def read(path: Path, label: str, *, private: bool) -> tuple[bytes, int]:
+                _, raw, mode = operations._read_source_record(
                     path, label=label, maximum=operations.SOURCE_RECEIPT_BYTES_LIMIT, private=private,
-                )[1]
+                )
+                return raw, mode
 
-            profile_raw = read(profile_path, "cleanup primary profile", private=False)
-            binding_raw = read(binding_path, "cleanup installation binding", private=True)
+            profile_raw, profile_mode = read(profile_path, "cleanup primary profile", private=False)
+            profile_sha256 = operations.sha256_bytes(profile_raw)
+            binding_raw, binding_mode = read(binding_path, "cleanup installation binding", private=True)
             binding = operations._closed(
                 operations._source_json(binding_raw, "cleanup installation binding"),
                 {"schema", "project_id", "primary_root", "primary_workspace_id", "profile_sha256",
@@ -2232,44 +2292,80 @@ class NativeCleanupBackend:
                     or binding["project_id"] != project_id
                     or binding["primary_root"] != str(primary)
                     or not workspace_id or binding["primary_workspace_id"] != workspace_id
-                    or binding["profile_sha256"] != operations.sha256_bytes(profile_raw)):
+                    or (not allow_historical_v2 and binding["profile_sha256"] != profile_sha256)):
                 raise CleanupError("rootless cleanup profile differs from the native installation binding")
             receipt_path = operations._source_canonical_path(binding["receipt_path"], "cleanup receipt path")
-            receipt_raw = read(receipt_path, "cleanup installation receipt", private=True)
+            receipt_raw, receipt_mode = read(receipt_path, "cleanup installation receipt", private=True)
             if binding["receipt_sha256"] != operations.sha256_bytes(receipt_raw):
                 raise CleanupError("cleanup installation receipt digest differs")
             receipt = operations._source_json(receipt_raw, "cleanup installation receipt")
             kit_root = operations._source_canonical_root(binding["kit_root"], "cleanup Kit root")
-            operations.validate_runtime_v3_receipt(receipt, primary, kit_root)
+            historical_v2 = (
+                allow_historical_v2 and receipt.get("schema") == "delivery-runtime-publication-v2"
+                and receipt.get("policy") == "delivery_reliability_v1"
+            )
+            if not historical_v2 and binding["profile_sha256"] != profile_sha256:
+                raise CleanupError("rootless cleanup profile differs from the native installation binding")
+            metadata = {
+                **receipt, "schema": "delivery-runtime-publication-v3",
+                "policy": "delivery_reliability_project_content_v1",
+            } if historical_v2 else receipt
+            operations.validate_runtime_v3_receipt(metadata, primary, kit_root)
             memory = receipt["project_memory"]
             expected = {key: memory[key] for key in ("project_key", "project_uid")} | {"mode": "r2"}
             profile = tomllib.loads(profile_raw.decode("utf-8"))
             if receipt["project_id"] != project_id or profile.get("project_memory") != expected:
                 raise CleanupError("rootless cleanup storage identity differs from the receipt")
+            root = operations._source_canonical_root(memory["root"], "cleanup R2 root")
+            root_info = root.stat() if historical_v2 else None
+            pinned_profile, pinned_sha256 = profile_raw, profile_sha256
+            confirm_git = None
+            if historical_v2:
+                if profile_mode & 0o111:
+                    raise CleanupError("historical cleanup profile has executable mode")
+                pinned_profile, confirm_git = NativeCleanupBackend._historical_profile_preimage(
+                    primary, kit_root, binding, receipt, profile_raw,
+                )
+                pinned_sha256 = operations.sha256_bytes(pinned_profile)
             entries = [row for row in receipt["files"]
                        if row["root"] == str(primary) and row["relative_path"] == ".kent/workflow-profile.toml"]
-            if (len(entries) != 1 or entries[0]["sha256"] != binding["profile_sha256"]
-                    or entries[0]["byte_size"] != len(profile_raw)
+            if (len(entries) != 1 or pinned_sha256 != binding["profile_sha256"]
+                    or entries[0]["sha256"] != binding["profile_sha256"]
+                    or entries[0]["byte_size"] != len(pinned_profile)
                     or entries[0]["mode"] & 0o111):
                 raise CleanupError("rootless cleanup profile differs from the published receipt")
-            root = operations._source_canonical_root(memory["root"], "cleanup R2 root")
-            if (read(profile_path, "cleanup primary profile", private=False) != profile_raw
-                    or read(binding_path, "cleanup installation binding", private=True) != binding_raw
-                    or read(receipt_path, "cleanup installation receipt", private=True) != receipt_raw):
+            def same_record(path: Path, label: str, raw: bytes, mode: int, *, private: bool) -> bool:
+                current_raw, current_mode = read(path, label, private=private)
+                return current_raw == raw and (not historical_v2 or current_mode == mode)
+
+            if (not same_record(profile_path, "cleanup primary profile", profile_raw, profile_mode, private=False)
+                    or not same_record(binding_path, "cleanup installation binding", binding_raw, binding_mode,
+                                       private=True)
+                    or not same_record(receipt_path, "cleanup installation receipt", receipt_raw, receipt_mode,
+                                       private=True)):
                 raise CleanupError("rootless cleanup installation changed during resolution")
+            if root_info is not None:
+                root_after = _check_path_components(root)
+                if (root_after is None or not stat.S_ISDIR(root_after.st_mode)
+                        or (root_after.st_dev, root_after.st_ino) != (root_info.st_dev, root_info.st_ino)):
+                    raise CleanupError("rootless cleanup installation changed during resolution")
+            if confirm_git is not None:
+                confirm_git()
             return root
         except CleanupError:
             raise
-        except (ValueError, OSError, operations.OperationError) as error:
+        except (ValueError, OSError, kit_runtime.KitRuntimeError, operations.OperationError) as error:
             raise CleanupError("rootless cleanup installation is unavailable or invalid") from error
 
     def _cleanup_inline_root(
         self, primary: Path, profile: Mapping[str, Any], *, project_id: str, workspace_id: str,
+        allow_historical_v2: bool = False,
     ) -> Path:
         memory = profile.get("project_memory")
         if isinstance(memory, dict) and set(memory) == {"project_key", "project_uid", "mode"}:
             return self._receipted_inline_memory_root(
                 primary, project_id=project_id, workspace_id=workspace_id,
+                allow_historical_v2=allow_historical_v2,
             )
         return self._inline_memory_root(profile)
 
@@ -2899,6 +2995,7 @@ class NativeCleanupBackend:
             memory_root = self._cleanup_inline_root(
                 primary, self._read_inline_profile(primary / ".kent/workflow-profile.toml"),
                 project_id=project_id, workspace_id=task["workspace_id"],
+                allow_historical_v2=True,
             )
         protected_roots.append({
             "path": str(memory_root), "kind": "r2-storage",

@@ -1815,6 +1815,188 @@ class NativeCleanupTests(unittest.TestCase):
             "ci_helper": str(primary / "ci"), "helper_bindings": [],
         }))
 
+    def _historical_v2_cleanup_binding(self, primary, root, project_id, workspace_id):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(primary), *args]).decode().strip()
+
+        git("init", "--quiet")
+        git("config", "user.name", "Cleanup fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "core.hooksPath", os.devnull)
+        profile = primary / ".kent/workflow-profile.toml"
+        rooted_line = f'root = "{root}"\n'.encode()
+        rootless = (
+            b'[project_memory]\nmode = "r2"\nproject_key = "fixture"\nproject_uid = "fixture-uid"\n'
+            b'[commands]\nproject_memory = ".kent/scripts/workflow-project-memory"\n'
+        )
+        rooted = rootless.replace(b'mode =', rooted_line + b'mode =', 1)
+        profile.write_bytes(rooted)
+        git("add", str(profile))
+        git("commit", "--quiet", "-m", "Publish rooted profile")
+        prior = git("rev-parse", "HEAD")
+        historical = self.root / "historical-kit"
+        git("worktree", "add", "--quiet", "--detach", str(historical), prior)
+        profile.write_bytes(rootless)
+        git("add", str(profile))
+        git("commit", "--quiet", "-m", "Publish rootless profile")
+        ref = "refs/remotes/origin/main"
+        git("update-ref", ref, "HEAD")
+
+        binding_dir = self.root / ".kent/project-memory-bindings"
+        binding_dir.parent.mkdir(mode=0o700, exist_ok=True)
+        binding_dir.mkdir(mode=0o700, exist_ok=True)
+        receipt_path = binding_dir / f"{project_id}.receipt.json"
+        receipt_path.touch(mode=0o600)
+        binding_path = binding_dir / f"{project_id}.json"
+        binding_path.touch(mode=0o600)
+        digest = hashlib.sha256(rooted).hexdigest()
+        receipt = {
+            "schema": "delivery-runtime-publication-v2", "policy": "delivery_reliability_v1",
+            "project_id": project_id, "workflow_id": WORKFLOW, "source_commit": prior,
+            "kit_commit": prior, "runtime_roots": [str(primary), str(historical)], "local_inputs": [],
+            "files": [{"root": str(primary), "relative_path": ".kent/workflow-profile.toml",
+                       "sha256": digest, "byte_size": len(rooted), "mode": 0o600}],
+            "project_memory": {"root": str(root), "project_key": "fixture",
+                               "project_uid": "fixture-uid", "legacy_task_ids": ["legacy-1"]},
+        }
+        binding = {
+            "schema": operations.SOURCE_BINDING_SCHEMA, "project_id": project_id,
+            "primary_root": str(primary), "primary_workspace_id": workspace_id,
+            "profile_sha256": digest, "receipt_path": str(receipt_path),
+            "kit_root": str(historical), "source_ref": ref, "kit_ref": ref,
+            "ci_helper": str(historical / "ci"), "helper_bindings": [],
+        }
+
+        def write_records(current_binding, current_receipt):
+            raw = canonical_bytes(current_receipt)
+            receipt_path.write_bytes(raw)
+            binding_path.write_bytes(canonical_bytes({
+                **current_binding, "receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            }))
+
+        write_records(binding, receipt)
+        return SimpleNamespace(
+            git=git, primary=primary, profile=profile, rootless=rootless, root=root, receipt=receipt,
+            binding=binding, binding_path=binding_path, receipt_path=receipt_path, write_records=write_records,
+            ref=ref, prior=prior, head=git("rev-parse", "HEAD"), historical=historical,
+        )
+
+    def test_historical_v2_profile_preserves_receipted_storage(self):
+        primary = self.root / "historical-primary"
+        (primary / ".kent").mkdir(parents=True)
+        root = self.root / "historical-r2"
+        root.mkdir()
+        self._historical_v2_cleanup_binding(primary, root, PROJECT, "workspace-1")
+        with mock.patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(
+                NativeCleanupBackend._receipted_inline_memory_root(
+                    primary, project_id=PROJECT, workspace_id="workspace-1", allow_historical_v2=True,
+                ),
+                root,
+            )
+            with self.assertRaises(CleanupError):
+                NativeCleanupBackend._receipted_inline_memory_root(
+                    primary, project_id=PROJECT, workspace_id="workspace-1",
+                )
+
+    def test_historical_v2_profile_rejects_unqualified_inputs(self):
+        primary = self.root / "historical-primary"
+        (primary / ".kent").mkdir(parents=True)
+        root = self.root / "historical-r2"
+        root.mkdir()
+        record = self._historical_v2_cleanup_binding(primary, root, PROJECT, "workspace-1")
+        foreign = self.root / "foreign-kit"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", str(primary), str(foreign)], check=True)
+        subprocess.run(["git", "-C", str(foreign), "switch", "--quiet", "--detach", record.prior], check=True)
+        other = self.root / "other-r2"
+        other.mkdir()
+
+        def resolve():
+            return NativeCleanupBackend._receipted_inline_memory_root(
+                primary, project_id=PROJECT, workspace_id="workspace-1", allow_historical_v2=True,
+            )
+
+        with mock.patch.object(Path, "home", return_value=self.root):
+            for binding_change, receipt_change in (
+                ({"primary_workspace_id": "foreign-space"}, {}),
+                ({"primary_root": str(foreign)}, {}),
+                ({"source_ref": "HEAD"}, {}),
+                ({"profile_sha256": "a" * 64}, {}),
+                ({}, {"project_id": "project-99999999-9999-4999-8999-999999999999"}),
+                ({}, {"project_memory": {**record.receipt["project_memory"], "root": str(other)}}),
+                ({}, {"project_memory": {**record.receipt["project_memory"], "project_uid": "foreign"}}),
+                ({}, {"files": [{**record.receipt["files"][0], "sha256": "a" * 64}]}),
+                ({}, {"policy": "delivery_reliability_project_content_v1"}),
+                ({}, {"schema": "delivery-runtime-publication-v1"}),
+                ({}, {"schema": "delivery-runtime-publication-v3",
+                      "policy": "delivery_reliability_project_content_v1"}),
+                ({"kit_root": str(foreign)}, {"runtime_roots": [str(primary), str(foreign)]}),
+            ):
+                with self.subTest(binding=binding_change, receipt=receipt_change):
+                    record.write_records({**record.binding, **binding_change}, {**record.receipt, **receipt_change})
+                    with self.assertRaises(CleanupError):
+                        resolve()
+            record.write_records(record.binding, record.receipt)
+            record.receipt_path.chmod(0o644)
+            with self.assertRaises(CleanupError):
+                resolve()
+            record.receipt_path.chmod(0o600)
+            record.receipt_path.write_bytes(record.receipt_path.read_bytes() + b" ")
+            with self.assertRaisesRegex(CleanupError, "receipt digest differs"):
+                resolve()
+            record.write_records(record.binding, record.receipt)
+            record.profile.chmod(0o755)
+            with self.assertRaisesRegex(CleanupError, "executable mode"):
+                resolve()
+            record.profile.chmod(0o644)
+            record.profile.write_bytes(record.rootless + b"\n")
+            with self.assertRaisesRegex(CleanupError, "published checkout"):
+                resolve()
+            record.git("add", str(record.profile))
+            record.git("commit", "--quiet", "-m", "Publish an additional profile edit")
+            record.git("update-ref", record.ref, "HEAD")
+            with self.assertRaisesRegex(CleanupError, "single R2 root removal"):
+                resolve()
+            record.git("switch", "--quiet", "--detach", record.head)
+            record.git("update-ref", record.ref, record.prior)
+            with self.assertRaises(CleanupError):
+                resolve()
+            record.git("update-ref", record.ref, record.head)
+            self.assertEqual(resolve(), root)
+
+            original_read = operations._read_source_record
+            receipt_reads = 0
+
+            def move_publication_ref(path, **options):
+                nonlocal receipt_reads
+                result = original_read(path, **options)
+                if path == record.receipt_path:
+                    receipt_reads += 1
+                    if receipt_reads == 2:
+                        record.git("update-ref", record.ref, record.prior)
+                return result
+
+            with (
+                mock.patch.object(operations, "_read_source_record", side_effect=move_publication_ref),
+                self.assertRaisesRegex(CleanupError, "Git cohort changed during resolution"),
+            ):
+                resolve()
+            record.git("update-ref", record.ref, record.head)
+
+            original = NativeCleanupBackend._historical_profile_preimage
+
+            def swap_storage(*args):
+                raw = original(*args)
+                root.rename(root.with_name("prior-store"))
+                root.mkdir()
+                return raw
+
+            with (
+                mock.patch.object(NativeCleanupBackend, "_historical_profile_preimage", side_effect=swap_storage),
+                self.assertRaisesRegex(CleanupError, "installation changed during resolution"),
+            ):
+                resolve()
+
     def _exercise_cleanup_handoff(self, *, external, rootless=False):
         task_root = self.root / "task-worktree"
         task_root.mkdir()
@@ -2628,6 +2810,14 @@ class NativeCleanupTests(unittest.TestCase):
                 side_effect=AssertionError("recorded inventory must not re-resolve storage"),
             ):
                 backend.revalidate(finite.inventories[0].value)
+            historical = self._historical_v2_cleanup_binding(victim_primary, victim_r2, victim_project, victim_workspace)
+            with mock.patch.object(Path, "home", return_value=self.root):
+                projected = backend.inspect_history(request)
+                self.assertEqual(projected.raw, finite.raw)
+                self.assertIn(victim_r2, backend._profile_memory_roots([victim_primary, historical.historical]))
+                self.assertIn(victim_session, [
+                    row["session_id"] for row in backend.revalidate(projected.inventories[0].value)
+                ])
             victim_profile.write_bytes(legacy_profile)
             legacy_request = {
                 key: value for key, value in request.items()
