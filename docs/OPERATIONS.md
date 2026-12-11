@@ -7,6 +7,7 @@ Commands below run from the Kit checkout unless stated otherwise.
 - [Install the Kit](#install-the-kit)
 - [Connect a project](#connect-a-project)
 - [Use specialist roles](#use-specialist-roles)
+- [Recover a retained workflow agent from a context loop](#recover-a-retained-workflow-agent-from-a-context-loop)
 - [Developing the Kit](#developing-the-kit)
 - [Find an operational contract](#find-an-operational-contract)
 
@@ -354,6 +355,48 @@ See [role definitions](../agents/) and
 [effective configuration](../config/subagents.toml) for behavior and capabilities.
 Supervision runs within a live session; it does not provide an independent
 scheduler or observation after the session exits.
+
+## Recover a retained workflow agent from a context loop
+
+Use this procedure when a live, retained workflow agent repeats a question
+whose answer is already established by an original decision and a verified
+correction. Diagnose a missing execution, unavailable service, invalid command,
+or genuine new blocker through its own recovery procedure.
+
+1. Verify the original Task, Node, Session and Step in Kent, the pending
+   Question if present, and the last known effect status. Confirm with the
+   current custodian which specific external actions are held. Establish the
+   hold before answering a pending Question or submitting `/compact`, and
+   keep it in place until the request settles and the outcome is verified.
+   If the hold cannot be established, stop and diagnose before proceeding.
+2. Include the hold in any truthful answer to a pending Question: answering
+   can resume the agent immediately. Route unresolved decisions to the human.
+   Wait for the human's actual answer when the decision is theirs. Before
+   submitting `/compact`, confirm that the Question is closed, read the
+   recorded answer, and recheck the assignment, Step, and restrictions
+   against that answer.
+3. Recheck the assignment and Step immediately before submitting
+   `/compact <instructions>` once in that Session's TUI. Include the assignment,
+   original decision and evidence locators, verified correction, open blockers
+   and specific actions held. State explicitly that the old assignment and
+   permissions cannot carry over to another Step. `kent run steer` delivers guidance as text;
+   it does not invoke `/compact`.
+4. If Kent queues the request, track the assignment and Step until it settles:
+   the request is scoped to the Session, and the TUI in Kent 2.15.0 cannot
+   cancel an individual accepted request. If either changes, keep the holds
+   and observe settlement without interrupting or repeating the request. If it ran, verify the
+   actual assignment and any effects under their existing procedures.
+5. Verify that manual compaction completed and that the original assignment
+   and Step returned. Check refreshed instructions against retained helper
+   versions, carried values, and pending decisions before continuing. Look
+   for substantive progress or a different, genuine blocker. If compaction
+   fails, the assignment is missing, or the same loop persists, stop and
+   diagnose the observed state.
+
+A completed compaction records a context replacement. Workflow completion
+still requires its normal acknowledgment, and external effects with unknown
+status require readback under the existing procedure before any replay
+decision. Keep the original scope and approval requirements.
 
 ## Developing the Kit
 

@@ -79,6 +79,10 @@ permissions. Preserve genuine technical/human limits and later corrections.
 
 # Recovery
 
+If a retained workflow agent repeats an already-resolved Question, see
+`docs/OPERATIONS.md` in the installed Kit checkout, “Recover a retained workflow
+agent from a context loop.”
+
 For an explicitly selected merged-cleanup route, follow the installed
 `contracts/merged-cleanup.md`. Register actual Task membership and reused helper
 roots through `cleanup-merged-task register-supervisor` with agent attribution.
