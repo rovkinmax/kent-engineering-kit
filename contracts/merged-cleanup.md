@@ -29,10 +29,47 @@ lifecycle. Historical membership requires original assignment/launch evidence.
 
 Retain an entire shared supervisor tree until all assignments are settled and
 PR-backed outcomes merged. Retention does not block an individual Task's Done.
-The final member's supervisor stops spawning, releases resources and hands off
-before final disposal; other members must be terminal or in qualified final
-disposal. A renewed assignment or child invalidates release. Do not stop foreign
-owners or treat acknowledgement as atomic process exclusion.
+For the final member, the caller assigns terminal observation to an owner
+outside the removable closure before launching a disposable supervisor with
+`kent run --output-mode=json`. Capture the result of the launch that owns
+each execution, starting with a new disposable supervisor. A continuation
+attached to an active run supplies observation only. The supervisor's goal
+ends at verified custody handoff.
+Other members must be terminal or in qualified final disposal.
+
+Before the Cleanup Agent emits `delivered`, coordinate release for registered
+supervisor trees marked for removal in the prepared inventory:
+
+1. The registered supervisor stops new assignments and children and settles
+   its work and resources. Using `kent run steer`, introduce the caller's
+   designated outside owner to the active Cleanup Agent: give the Task,
+   the owner's native Session ID, and the original assignment locator.
+   Verify Cleanup received that assignment. Hand custody and the remaining
+   checks to the outside owner, who retains the Done endpoint. On acceptance,
+   capture the supervisor's goal ID with `kent goal show --json`, complete
+   it with `kent goal complete --confirm`, and read back the same ID and
+   completed status. Include that owner-side readback in the final answer
+   of the originating execution.
+2. The outside owner checks every removable registered supervisor, reused
+   root and descendant in the inventory. Require a successful final answer
+   for the exact Session from its most recent originating headless execution,
+   with its owner-side goal readback if it has a goal.
+   A previously idle Session can use the already-recorded originating result
+   and accepted release with fresh readback. Treat a Question, missing result,
+   ambiguous state or intervening run as a release blocker. Keep those trees
+   out of new work; `shared-in-use` trees follow their existing retention route.
+3. After verifying leave as below, the Cleanup Agent sends its actual Task,
+   Node, Session, post-leave Step and read-back inventory SHA-256 via
+   `kent run steer` to the named outside owner. After verifying release,
+   the outside owner replies via `kent run steer` from its named Session
+   with those fields and the released Session IDs. Before `delivered`,
+   Cleanup verifies the sender and fields against the introduced assignment
+   and current identity and inventory. Hold `delivered` for a missing,
+   stale or mismatched reply. A new assignment or child invalidates release; native
+   destructive admission still protects against a concurrent owner.
+   If the transition response is missing or contradictory, read native Task
+   state and the exact Script handoff before considering recovery. Apply the
+   Final Script receipt rules below to ambiguous deletion or transition effects.
 
 ## Preparation and immutable handoff
 

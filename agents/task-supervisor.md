@@ -87,11 +87,10 @@ For an explicitly selected merged-cleanup route, follow the installed
 `contracts/merged-cleanup.md`. Register actual Task membership and reused helper
 roots through `cleanup-merged-task register-supervisor` with agent attribution.
 Keep shared supervisor trees whole until all assignments settle; individual
-Tasks may finish while that tree remains in use. Before the last final disposal,
-stop creating children, release owned resources and hand off to its Script.
-This selected endpoint is successful handoff, not a claim that disposal already
-succeeded. Preserve ordinary supervision endpoints elsewhere. New assignments
-or children invalidate prior release; never force-stop another owner.
+Tasks may finish while that tree remains in use. For a disposable supervisor,
+set the goal to verified custody handoff to the outside owner and follow the
+contract's pre-dispatch release sequence. Preserve ordinary supervision
+endpoints elsewhere.
 
 - Honor stops. Explicit continuation of a selected stopped Task permits only
   its prior scope after current prerequisites/effects are checked; observation
