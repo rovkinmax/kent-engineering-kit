@@ -17,7 +17,9 @@ import tomllib
 import unittest
 from importlib.machinery import SourceFileLoader
 from unittest import mock
+from uuid import UUID
 
+from workflowkit import lite_install
 from workflowkit.delivery import (
     build_canary_workflow,
     build_delivery_workflow,
@@ -26,7 +28,9 @@ from workflowkit.delivery import (
     cleanup_prompt,
     implement_prompt,
     janitor_recovery_prompt,
+    owner_replan_prompt,
     plan_prompt,
+    plan_revalidation_prompt,
     published_cleanup_prompt,
 )
 from workflowkit.kent import (
@@ -34,8 +38,9 @@ from workflowkit.kent import (
     KentCommandError,
     canonical_workflow_selector,
     execution_target_from_policy,
+    spec_as_json,
 )
-from workflowkit.graph import graph_matches_spec, plan_workflow_graph
+from workflowkit.graph import graph_matches_spec, native_graph_postimage, native_graph_projection, plan_workflow_graph
 from workflowkit.model import (
     EdgeSpec,
     NodeSpec,
@@ -48,6 +53,7 @@ from workflowkit.profile import ProjectProfile, ReleaseProfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+GRAPH_EQUIVALENCE = REPO_ROOT / "tests/fixtures/delivery-graph-equivalence.json"
 EXAMPLE_PROFILE = REPO_ROOT / "contracts" / "project-profile.example.toml"
 VERIFY_REPORT = REPO_ROOT / "templates" / "project" / "workflow-verify-report"
 VERIFY_DISPATCH = (
@@ -2672,6 +2678,72 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
 
         edge.validate()
 
+
+    def test_workflow_rejects_unknown_transition_prompt_parameters(self) -> None:
+        spec = build_delivery_workflow(self.load_profile(), 1)
+        for key, reference in (
+            ("start_plan", ".Params.ghost"),
+            ("start_plan", ".Params"),
+            ("verification_join_gate", ".Params.ghost"),
+            ("verification_join_gate", ".Params.verification_dispatch_fanout_verify.ghost"),
+            ("verification_join_gate", ".Params.standards_review_reported.standards_status"),
+        ):
+            with self.subTest(edge=key, reference=reference):
+                changed = replace(spec, edges=tuple(
+                    replace(edge, prompt=edge.prompt + " {{" + reference + "}}") if edge.key == key else edge
+                    for edge in spec.edges
+                ))
+                with self.assertRaisesRegex(SpecError, f"{key}.*{re.escape(reference)}"):
+                    changed.validate()
+
+    def test_transition_must_precede_prompt_on_every_first_entry(self) -> None:
+        packet = ParameterSpec("packet", "Materialized fixture result.")
+        nodes = (
+            NodeSpec("backlog", "start", "Backlog"),
+            NodeSpec("plan", "agent", "Plan", "default", "shell_command"),
+            NodeSpec("work", "agent", "Work", "default", "shell_command"),
+            NodeSpec("review", "agent", "Review", "default", "shell_command"),
+            NodeSpec("done", "terminal", "Done"),
+        )
+        edges = (
+            EdgeSpec("ingress", "backlog", "start", "plan", prompt="Plan.", transition_description="Plan."),
+            EdgeSpec("prepare", "plan", "produce", "work", prompt="Use {{.Params.packet}}.",
+                     parameters=(packet,), transition_description="Prepare."),
+            EdgeSpec("retry", "review", "repeat", "work", prompt="Use {{.Params.produce.packet}}.",
+                     parameters=(packet,), transition_description="Retry."),
+            EdgeSpec("send", "work", "verify", "review",
+                     prompt="Use {{.Params.produce.packet}} and {{.Params.commentary}}.",
+                     transition_description="Verify."),
+            EdgeSpec("finish", "review", "finish", "done", transition_description="Finish."),
+        )
+        spec = WorkflowSpec("Fixture", "Fixture.", "none", nodes, edges)
+        spec.validate()
+        with self.assertRaisesRegex(SpecError, r"send.*\.Params\.repeat\.packet.*not guaranteed"):
+            replace(spec, edges=tuple(
+                replace(edge, prompt="Use {{.Params.repeat.packet}}.") if edge.key == "send" else edge
+                for edge in edges
+            )).validate()
+        bypass = EdgeSpec("skip", "plan", "bypass", "work", prompt="Skip.", transition_description="Skip.")
+        with self.assertRaisesRegex(SpecError, r"(retry|send).*\.Params\.produce\.packet.*not guaranteed"):
+            replace(spec, edges=edges + (bypass,)).validate()
+
+    def test_join_owned_fields_are_unique_and_available_on_prior_join_transition(self) -> None:
+        spec = build_delivery_workflow(self.load_profile(), 1)
+        gate = next(edge for edge in spec.edges if edge.key == "verification_join_gate")
+        after_gate = next(edge for edge in spec.edges if edge.key == "gate_fix")
+        self.assertEqual(gate.target, after_gate.source)
+        replace(spec, edges=tuple(
+            replace(edge, prompt=edge.prompt + f" {{{{.Params.{gate.transition}.verification_status}}}}")
+            if edge is after_gate else edge for edge in spec.edges
+        )).validate()
+
+        reports = tuple(edge for edge in spec.edges if edge.target == gate.source)
+        first, second, *_ = reports
+        with self.assertRaisesRegex(SpecError, rf"{gate.source}.*{first.parameters[0].key}.*multiple"):
+            replace(spec, edges=tuple(
+                replace(edge, parameters=edge.parameters + (first.parameters[0],))
+                if edge is second else edge for edge in spec.edges
+            )).validate()
 
     def test_team_delivery_has_direct_fanout_join(self) -> None:
         profile = self.load_profile()
@@ -7330,6 +7402,189 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 native_graph_projection({"edges": [{"prompt_template": text}]})["edges"][0]["prompt_template"],
                 text,
             )
+
+    def test_replan_variants_render_only_the_explicit_finding_and_route_slots(self) -> None:
+        profile = self.load_profile()
+        guidance = "Project guidance: Detected plan-contract change: {{.Params.plan_route}} {{.Params.plan_route_context}}\n"
+        with mock.patch("workflowkit.delivery.context_instruction", return_value=guidance):
+            owner = owner_replan_prompt(profile)
+            review = plan_revalidation_prompt(profile, from_review=True)
+            drift = plan_revalidation_prompt(profile, from_review=False)
+        self.assertIn(guidance, owner)
+        self.assertIn(guidance, review)
+        self.assertIn(guidance, drift)
+        self.assertIn("Intended route after acceptance: continue\nRoute context: not-applicable\n", owner)
+        self.assertIn("Agent-reported substantive replanning finding (not a drift attestation): ", owner)
+        self.assertIn("This entry precedes source repair.", owner)
+        for prompt in (review, drift):
+            self.assertIn("Intended route after acceptance: {{.Params.plan_route}}\n", prompt)
+            self.assertIn("Route context: {{.Params.plan_route_context}}\n", prompt)
+        self.assertIn("Independent Plan Review findings: {{.Params.plan_review_report}}", review)
+        self.assertIn("Detected plan-contract change: {{.Params.plan_change_report}}", drift)
+
+    def test_delivery_graph_matches_pre_change_bytes(self) -> None:
+        golden = json.loads(GRAPH_EQUIVALENCE.read_bytes())["specimens"]
+        team = self.load_profile()
+        complexity = self.load_profile(lambda text: text.replace(
+            'writer_sessions = "fresh_per_slice"', 'writer_sessions = "continuous"\ncoder_selection = "complexity"',
+        ))
+        source_v2 = self.load_schema4_profile(lambda _: self.source_ci_profile_contents())
+        ci_off = self.load_schema4_profile(lambda _: self.schema4_runtime_v2_contents().replace(
+            "ci_monitoring = true", "ci_monitoring = false",
+        ).replace(', "wait_ci", "github_observation"]', ', "github_observation"]').replace(
+            'wait_ci = "3.0.0"\n', "",
+        ))
+        builder_path = REPO_ROOT / ".kent/workflows/kit_development.py"
+        loader = importlib.util.spec_from_file_location("golden_kit_development", builder_path)
+        assert loader is not None and loader.loader is not None
+        builder = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(builder)
+        profile = ProjectProfile.from_toml(
+            REPO_ROOT, (REPO_ROOT / ".kent/workflow-profile.toml").read_text(), check_files=False,
+        )
+        specimens = {
+            "kit_team_schema3": build_delivery_workflow(team, 1),
+            "kit_team_complexity": build_delivery_workflow(complexity, 1),
+            "kit_source_ci_v2": build_delivery_workflow(source_v2, 1),
+            "kit_schema4_ci_off": build_delivery_workflow(ci_off, 1),
+            "kit_canary": build_canary_workflow(team, 1),
+            "kit_smoke_lab": build_smoke_lab_workflow(team, ""),
+            "kit_current_legacy": builder.build_current_workflow(profile),
+            "kit_ready_lite": lite_install.load_spec(),
+        }
+        self.assertEqual(set(specimens), set(golden))
+
+        def digest(value):
+            encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return hashlib.sha256(encoded).hexdigest()
+
+        seed = {
+            "workflow_id": "11111111-1111-1111-1111-111111111111", "expected_version": 1,
+            "graph": {key: [] for key in ("node_groups", "nodes", "transition_groups", "edges")},
+        }
+        for key, spec in specimens.items():
+            with self.subTest(specimen=key):
+                self.assertEqual(digest(spec_as_json(spec)), golden[key]["spec"])
+                ids = (UUID(int=i) for i in range(1, 10000))
+                with mock.patch("workflowkit.graph.uuid.uuid4", side_effect=ids):
+                    plan = plan_workflow_graph(spec, seed, metadata_changed=False)
+                graph = plan.document["graph"]
+                self.assertEqual(
+                    digest(native_graph_projection(graph, workflow_id=seed["workflow_id"])),
+                    golden[key]["projection"],
+                )
+                self.assertTrue(graph_matches_spec(spec, plan.document))
+                rerender = plan_workflow_graph(spec, plan.document, metadata_changed=False)
+                self.assertFalse(rerender.graph_changed)
+                self.assertEqual(rerender.document, plan.document)
+
+    def test_native_graph_golden_distinguishes_identity_defaults_and_drift(self) -> None:
+        fixture = json.loads(GRAPH_EQUIVALENCE.read_bytes())
+        golden = fixture["synthetic_identity"]
+        spec = WorkflowSpec(
+            name="Identity fixture", description="Fixed native identifiers.", execution_target="head",
+            nodes=(
+                NodeSpec("backlog", "start", "Backlog"),
+                NodeSpec("implement", "agent", "Implement", agent="default", completion_mode="shell_command"),
+                NodeSpec("done", "terminal", "Done"),
+            ),
+            edges=(
+                EdgeSpec(
+                    "start_implement", "backlog", "start", "implement", prompt="Implement.",
+                    transition_description="Start.",
+                    requires_approval=True,
+                ),
+                EdgeSpec(
+                    "implement_done", "implement", "finish", "done", transition_description="Finish.",
+                    parameters=(ParameterSpec("scope", "Scope."),),
+                ),
+            ),
+        )
+        workflow_id = "11111111-1111-4111-8111-000000000001"
+        done_id = "11111111-1111-4111-8111-000000000002"
+        backlog_id = "11111111-1111-4111-8111-000000000003"
+        implement_id = "11111111-1111-4111-8111-000000000004"
+        finish_id = "11111111-1111-4111-8111-000000000005"
+        start_id = "11111111-1111-4111-8111-000000000006"
+        seed = {
+            "workflow_id": workflow_id, "expected_version": 1,
+            "graph": {
+                "node_groups": [],
+                "nodes": [
+                    {"key": "done", "id": done_id, "kind": "terminal", "display_name": "Done"},
+                    {"key": "backlog", "id": backlog_id, "kind": "start", "display_name": "Backlog"},
+                    {"key": "implement", "id": implement_id, "kind": "agent", "display_name": "Implement",
+                     "subagent_role": "default", "completion_mode": "shell_command"},
+                ],
+                "transition_groups": [
+                    {"transition_id": "finish", "id": finish_id, "source_node_id": implement_id},
+                    {"transition_id": "start", "id": start_id, "source_node_id": backlog_id},
+                ],
+                "edges": [
+                    {"key": "implement_done", "id": "11111111-1111-4111-8111-000000000007",
+                     "transition_group_id": finish_id, "target_node_id": done_id},
+                    {"key": "start_implement", "id": "11111111-1111-4111-8111-000000000008",
+                     "transition_group_id": start_id, "target_node_id": implement_id},
+                ],
+            },
+        }
+
+        def identities(graph):
+            return {
+                "node_groups": graph["node_groups"],
+                "nodes": [[row["key"], row["id"]] for row in graph["nodes"]],
+                "transition_groups": [[row[k] for k in ("transition_id", "id", "source_node_id")]
+                                      for row in graph["transition_groups"]],
+                "edges": [[row[k] for k in ("key", "id", "transition_group_id", "target_node_id")]
+                          for row in graph["edges"]],
+            }
+
+        plan = plan_workflow_graph(spec, seed, metadata_changed=False)
+        graph = plan.document["graph"]
+        by_key = {row["key"]: row for row in graph["edges"]}
+        self.assertFalse(by_key["start_implement"].get("parameters"))
+        self.assertEqual(
+            {key: row.get("parameters", []) for key, row in by_key.items()},
+            fixture["synthetic_parameters"],
+        )
+        self.assertEqual(identities(graph), golden)
+        self.assertEqual(plan_workflow_graph(spec, plan.document, metadata_changed=False).document, plan.document)
+        projected = native_graph_projection(graph)
+        encoded = native_graph_postimage(projected, workflow_id=seed["workflow_id"])
+        self.assertNotEqual(encoded, projected)
+        self.assertEqual(encoded, graph)
+        self.assertEqual(native_graph_projection(encoded), projected)
+        self.assertEqual(identities(encoded), golden)
+
+        rekeyed = deepcopy(plan.document)
+        replacement_id = "11111111-1111-4111-8111-000000000009"
+        rekeyed["graph"]["nodes"][2]["id"] = replacement_id
+        rekeyed["graph"]["transition_groups"][0]["source_node_id"] = replacement_id
+        rekeyed["graph"]["edges"][1]["target_node_id"] = replacement_id
+        self.assertTrue(graph_matches_spec(spec, rekeyed))
+        self.assertNotEqual(identities(rekeyed["graph"]), golden)
+        self.assertNotEqual(native_graph_projection(rekeyed["graph"]), native_graph_projection(graph))
+
+        changes = (
+            (1, ("prompt_template",), "Changed prompt."),
+            (0, ("parameters", 0, "key"), "different"),
+            (0, ("parameters", 0, "description"), "Changed description."),
+            (0, ("parameters", 0, "purpose"), "target_assignee"),
+            (1, ("requires_approval",), False),
+            (1, ("target_node_id",), done_id),
+            (1, ("transition_group_id",), finish_id),
+            (1, ("context_mode",), "continue_session"),
+            (1, ("context_source",), {"kind": "node", "node_key": "implement"}),
+        )
+        for edge_index, path, value in changes:
+            with self.subTest(path=path):
+                changed = deepcopy(plan.document)
+                target = changed["graph"]["edges"][edge_index]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                self.assertNotEqual(native_graph_projection(changed["graph"]), native_graph_projection(graph))
+                self.assertFalse(graph_matches_spec(spec, changed))
 
     def test_graph_projection_preserves_ids_order_and_unknown_fields(self) -> None:
         spec = WorkflowSpec(

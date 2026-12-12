@@ -5534,16 +5534,13 @@ not another question about whether to respect it.""" + selection_contract + cont
 
 
 def owner_replan_prompt(profile: ProjectProfile) -> str:
-    prompt = plan_revalidation_prompt(
+    prompt = _render_plan_revalidation_prompt(
         profile,
-        from_review=False,
         coder_selection=profile.coder_selection_policy() == "complexity",
-    )
-    prompt = prompt.replace("{{.Params.plan_route_context}}", "not-applicable")
-    prompt = prompt.replace("{{.Params.plan_route}}", "continue")
-    prompt = prompt.replace(
-        "Detected plan-contract change:",
-        "Agent-reported substantive replanning finding (not a drift attestation):",
+        finding_label="Agent-reported substantive replanning finding (not a drift attestation): "
+        "{{.Params.plan_change_report}}",
+        route="continue",
+        route_context="not-applicable",
     )
     return prompt + """
 
@@ -5906,6 +5903,27 @@ def plan_revalidation_prompt(
     from_review: bool,
     coder_selection: bool = False,
 ) -> str:
+    return _render_plan_revalidation_prompt(
+        profile,
+        coder_selection=coder_selection,
+        finding_label=(
+            "Independent Plan Review findings: {{.Params.plan_review_report}}"
+            if from_review
+            else "Detected plan-contract change: {{.Params.plan_change_report}}"
+        ),
+        route="{{.Params.plan_route}}",
+        route_context="{{.Params.plan_route_context}}",
+    )
+
+
+def _render_plan_revalidation_prompt(
+    profile: ProjectProfile,
+    *,
+    coder_selection: bool,
+    finding_label: str,
+    route: str,
+    route_context: str,
+) -> str:
     snapshot_instruction = (
         plan_storage_guidance(profile)
         + "\nCompare current plan content with the authoritative accepted snapshot. "
@@ -5914,11 +5932,6 @@ def plan_revalidation_prompt(
         else "compare the current\nplan with the prior normalized snapshot at\n"
         "`.kent/runtime/{{.TaskShortId}}/plan-contract.json`; checkbox state alone\n"
         "is intentionally absent from that contract."
-    )
-    finding_label = (
-        "Independent Plan Review findings: {{.Params.plan_review_report}}"
-        if from_review
-        else "Detected plan-contract change: {{.Params.plan_change_report}}"
     )
     selection_context = (
         "Previous accepted plan digest: "
@@ -5954,8 +5967,8 @@ Set `fix_context` to the exact remaining bounded Fix bundle preserved in
 {context_instruction(profile, "plan", "plan_revalidation", "plan")}{delivery_context_input(profile)}Workspace: {{{{.Params.workspace_path}}}}
 Plan: {{{{.Params.plan_path}}}}
 Work kind: {{{{.Params.work_kind}}}}
-Intended route after acceptance: {{{{.Params.plan_route}}}}
-Route context: {{{{.Params.plan_route_context}}}}
+Intended route after acceptance: {route}
+Route context: {route_context}
 {selection_context}Current context: {{{{.Params.review_context}}}}
 {finding_label}
 
