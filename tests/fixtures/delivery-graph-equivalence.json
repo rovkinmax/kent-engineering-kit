@@ -46,17 +46,27 @@
   "synthetic_identity": {
     "node_groups": [],
     "nodes": [
-      ["done", "node-done"],
-      ["backlog", "node-backlog"],
-      ["implement", "node-implement"]
+      ["done", "11111111-1111-4111-8111-000000000002"],
+      ["backlog", "11111111-1111-4111-8111-000000000003"],
+      ["implement", "11111111-1111-4111-8111-000000000004"]
     ],
     "transition_groups": [
-      ["finish", "group-finish", "node-implement"],
-      ["start", "group-start", "node-backlog"]
+      ["finish", "11111111-1111-4111-8111-000000000005", "11111111-1111-4111-8111-000000000004"],
+      ["start", "11111111-1111-4111-8111-000000000006", "11111111-1111-4111-8111-000000000003"]
     ],
     "edges": [
-      ["implement_done", "edge-done", "group-finish", "node-done"],
-      ["start_implement", "edge-start", "group-start", "node-implement"]
+      [
+        "implement_done", "11111111-1111-4111-8111-000000000007",
+        "11111111-1111-4111-8111-000000000005", "11111111-1111-4111-8111-000000000002"
+      ],
+      [
+        "start_implement", "11111111-1111-4111-8111-000000000008",
+        "11111111-1111-4111-8111-000000000006", "11111111-1111-4111-8111-000000000004"
+      ]
     ]
+  },
+  "synthetic_parameters": {
+    "implement_done": [{"key": "scope", "description": "Scope.", "purpose": "ordinary"}],
+    "start_implement": []
   }
 }

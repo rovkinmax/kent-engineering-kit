@@ -7479,7 +7479,8 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 self.assertEqual(rerender.document, plan.document)
 
     def test_native_graph_golden_distinguishes_identity_defaults_and_drift(self) -> None:
-        golden = json.loads(GRAPH_EQUIVALENCE.read_bytes())["synthetic_identity"]
+        fixture = json.loads(GRAPH_EQUIVALENCE.read_bytes())
+        golden = fixture["synthetic_identity"]
         spec = WorkflowSpec(
             name="Identity fixture", description="Fixed native identifiers.", execution_target="head",
             nodes=(
@@ -7490,31 +7491,40 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             edges=(
                 EdgeSpec(
                     "start_implement", "backlog", "start", "implement", prompt="Implement.",
-                    transition_description="Start.", parameters=(ParameterSpec("scope", "Scope."),),
+                    transition_description="Start.",
                     requires_approval=True,
                 ),
-                EdgeSpec("implement_done", "implement", "finish", "done", transition_description="Finish."),
+                EdgeSpec(
+                    "implement_done", "implement", "finish", "done", transition_description="Finish.",
+                    parameters=(ParameterSpec("scope", "Scope."),),
+                ),
             ),
         )
+        workflow_id = "11111111-1111-4111-8111-000000000001"
+        done_id = "11111111-1111-4111-8111-000000000002"
+        backlog_id = "11111111-1111-4111-8111-000000000003"
+        implement_id = "11111111-1111-4111-8111-000000000004"
+        finish_id = "11111111-1111-4111-8111-000000000005"
+        start_id = "11111111-1111-4111-8111-000000000006"
         seed = {
-            "workflow_id": "11111111-1111-1111-1111-111111111111", "expected_version": 1,
+            "workflow_id": workflow_id, "expected_version": 1,
             "graph": {
                 "node_groups": [],
                 "nodes": [
-                    {"key": "done", "id": "node-done", "kind": "terminal", "display_name": "Done"},
-                    {"key": "backlog", "id": "node-backlog", "kind": "start", "display_name": "Backlog"},
-                    {"key": "implement", "id": "node-implement", "kind": "agent", "display_name": "Implement",
+                    {"key": "done", "id": done_id, "kind": "terminal", "display_name": "Done"},
+                    {"key": "backlog", "id": backlog_id, "kind": "start", "display_name": "Backlog"},
+                    {"key": "implement", "id": implement_id, "kind": "agent", "display_name": "Implement",
                      "subagent_role": "default", "completion_mode": "shell_command"},
                 ],
                 "transition_groups": [
-                    {"transition_id": "finish", "id": "group-finish", "source_node_id": "node-implement"},
-                    {"transition_id": "start", "id": "group-start", "source_node_id": "node-backlog"},
+                    {"transition_id": "finish", "id": finish_id, "source_node_id": implement_id},
+                    {"transition_id": "start", "id": start_id, "source_node_id": backlog_id},
                 ],
                 "edges": [
-                    {"key": "implement_done", "id": "edge-done", "transition_group_id": "group-finish",
-                     "target_node_id": "node-done"},
-                    {"key": "start_implement", "id": "edge-start", "transition_group_id": "group-start",
-                     "target_node_id": "node-implement"},
+                    {"key": "implement_done", "id": "11111111-1111-4111-8111-000000000007",
+                     "transition_group_id": finish_id, "target_node_id": done_id},
+                    {"key": "start_implement", "id": "11111111-1111-4111-8111-000000000008",
+                     "transition_group_id": start_id, "target_node_id": implement_id},
                 ],
             },
         }
@@ -7531,6 +7541,12 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
 
         plan = plan_workflow_graph(spec, seed, metadata_changed=False)
         graph = plan.document["graph"]
+        by_key = {row["key"]: row for row in graph["edges"]}
+        self.assertFalse(by_key["start_implement"].get("parameters"))
+        self.assertEqual(
+            {key: row.get("parameters", []) for key, row in by_key.items()},
+            fixture["synthetic_parameters"],
+        )
         self.assertEqual(identities(graph), golden)
         self.assertEqual(plan_workflow_graph(spec, plan.document, metadata_changed=False).document, plan.document)
         projected = native_graph_projection(graph)
@@ -7541,28 +7557,29 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         self.assertEqual(identities(encoded), golden)
 
         rekeyed = deepcopy(plan.document)
-        rekeyed["graph"]["nodes"][2]["id"] = "different-implement"
-        rekeyed["graph"]["transition_groups"][0]["source_node_id"] = "different-implement"
-        rekeyed["graph"]["edges"][1]["target_node_id"] = "different-implement"
+        replacement_id = "11111111-1111-4111-8111-000000000009"
+        rekeyed["graph"]["nodes"][2]["id"] = replacement_id
+        rekeyed["graph"]["transition_groups"][0]["source_node_id"] = replacement_id
+        rekeyed["graph"]["edges"][1]["target_node_id"] = replacement_id
         self.assertTrue(graph_matches_spec(spec, rekeyed))
         self.assertNotEqual(identities(rekeyed["graph"]), golden)
         self.assertNotEqual(native_graph_projection(rekeyed["graph"]), native_graph_projection(graph))
 
         changes = (
-            (("prompt_template",), "Changed prompt."),
-            (("parameters", 0, "key"), "different"),
-            (("parameters", 0, "description"), "Changed description."),
-            (("parameters", 0, "purpose"), "target_assignee"),
-            (("requires_approval",), False),
-            (("target_node_id",), "node-done"),
-            (("transition_group_id",), "group-finish"),
-            (("context_mode",), "continue_session"),
-            (("context_source",), {"kind": "node", "node_key": "implement"}),
+            (1, ("prompt_template",), "Changed prompt."),
+            (0, ("parameters", 0, "key"), "different"),
+            (0, ("parameters", 0, "description"), "Changed description."),
+            (0, ("parameters", 0, "purpose"), "target_assignee"),
+            (1, ("requires_approval",), False),
+            (1, ("target_node_id",), done_id),
+            (1, ("transition_group_id",), finish_id),
+            (1, ("context_mode",), "continue_session"),
+            (1, ("context_source",), {"kind": "node", "node_key": "implement"}),
         )
-        for path, value in changes:
+        for edge_index, path, value in changes:
             with self.subTest(path=path):
                 changed = deepcopy(plan.document)
-                target = changed["graph"]["edges"][1]
+                target = changed["graph"]["edges"][edge_index]
                 for key in path[:-1]:
                     target = target[key]
                 target[path[-1]] = value
