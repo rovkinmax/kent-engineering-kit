@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import json
@@ -1254,21 +1255,31 @@ jobs:
             self.assertEqual(git("status", "--porcelain"), "")
 
     def test_ruby_normalizer_rejects_aliases_duplicates_and_matrices(self) -> None:
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build: &job\n    name: Build\n  copy: *job\n",
-                ".github/workflows/ci.yml",
-            )
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build:\n    name: Build\n    name: Duplicate\n",
-                ".github/workflows/ci.yml",
-            )
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build:\n    strategy:\n      matrix: {os: [linux, macos]}\n",
-                ".github/workflows/ci.yml",
-            )
+        valid = b"""name: PR
+on: pull_request
+permissions: {contents: read}
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        alias = valid.replace(
+            b"  build:\n",
+            b"  build: &job\n",
+        ) + b"  copy: *job\n"
+        duplicate = valid.replace(
+            b"    runs-on: ubuntu-latest\n",
+            b"    runs-on: ubuntu-latest\n    runs-on: macos-latest\n",
+        )
+        matrix = valid.replace(
+            b"    name: Build\n",
+            b"    name: Build\n    strategy:\n      matrix: {os: [linux, macos]}\n",
+        )
+        for raw in (alias, duplicate, matrix):
+            with self.subTest(raw=raw), self.assertRaises(CiContractError):
+                normalize_github_workflow(raw, ".github/workflows/ci.yml")
 
     def test_workflow_is_credential_free_and_source_only(self) -> None:
         source = normalize_github_workflow(
@@ -1355,6 +1366,95 @@ jobs:
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stderr)
+
+
+class RubyNormalizerAssetTest(unittest.TestCase):
+    ASSET_NAME = "ci_contract_ruby.rb"
+    ASSET_SIZE = 10547
+    ASSET_SHA256 = "d04d0423c0a7cd38d6d63ef62383814841c9c78d97e9999ad0e222dde36c9e7d"
+
+    def test_asset_matches_the_reviewed_program(self) -> None:
+        asset = ROOT / "workflowkit" / self.ASSET_NAME
+        raw = asset.read_bytes()
+        self.assertEqual(len(raw), self.ASSET_SIZE)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.ASSET_SHA256)
+
+    def test_normalizer_passes_exact_asset_bytes_to_ruby_e_source(self) -> None:
+        asset = ROOT / "workflowkit" / self.ASSET_NAME
+        raw = asset.read_bytes()
+        result = mock.Mock(returncode=0, stdout=b"{}")
+        with mock.patch.object(
+            ci_contract,
+            "run_bounded_command",
+            return_value=result,
+        ) as bounded:
+            normalized = normalize_github_workflow(
+                b"name: PR\n",
+                ".github/workflows/ci.yml",
+                timeout=3.5,
+            )
+        self.assertEqual(normalized, {})
+        arguments = bounded.call_args.args[0]
+        self.assertEqual(arguments[:4], ["ruby", "-rjson", "-ryaml", "-e"])
+        self.assertEqual(arguments[4].encode("utf-8"), raw)
+        self.assertEqual(arguments[5:], ["yaml", ".github/workflows/ci.yml", "null"])
+        self.assertEqual(bounded.call_args.kwargs["stdin"], b"name: PR\n")
+        self.assertEqual(bounded.call_args.kwargs["timeout"], 3.5)
+        self.assertEqual(
+            bounded.call_args.kwargs["output_limit"],
+            ci_contract.MAX_RUBY_OUTPUT_BYTES,
+        )
+
+    def test_loader_rejects_missing_symlink_nonregular_and_changed_assets_before_ruby(
+        self,
+    ) -> None:
+        for defect in ("missing", "symlink", "directory", "changed"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                package = Path(temporary) / "workflowkit"
+                package.mkdir()
+                module = package / "ci_contract.py"
+                module.write_text("# isolated module path\n")
+                asset = package / self.ASSET_NAME
+                if defect == "symlink":
+                    target = Path(temporary) / "outside.rb"
+                    target.write_bytes(b"puts 'not accepted through a symlink'\n")
+                    asset.symlink_to(target)
+                elif defect == "directory":
+                    asset.mkdir()
+                elif defect == "changed":
+                    asset.write_bytes(b"puts 'substituted'\n")
+
+                with (
+                    mock.patch.object(ci_contract, "__file__", str(module)),
+                    mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+                    self.assertRaises(CiContractError),
+                ):
+                    normalize_github_workflow(
+                        b"name: PR\n",
+                        ".github/workflows/ci.yml",
+                    )
+                bounded.assert_not_called()
+
+    def test_loader_rejects_a_noncanonical_module_path_before_ruby(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "workflowkit"
+            package.mkdir()
+            module = package / "ci_contract.py"
+            module.write_text("# canonical module\n")
+            asset = package / self.ASSET_NAME
+            asset.write_bytes(b"placeholder\n")
+            alias = package / "ci_contract_alias.py"
+            alias.symlink_to(module)
+            with (
+                mock.patch.object(ci_contract, "__file__", str(alias)),
+                mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+                self.assertRaises(CiContractError),
+            ):
+                normalize_github_workflow(
+                    b"name: PR\n",
+                    ".github/workflows/ci.yml",
+                )
+            bounded.assert_not_called()
 
 
 if __name__ == "__main__":
