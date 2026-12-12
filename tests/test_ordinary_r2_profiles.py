@@ -694,7 +694,7 @@ class OrdinaryFacadeTests(unittest.TestCase):
 class InstallerTests(unittest.TestCase):
     FILES = {
         "bin/kent-mcp-call": (
-            "adapters/mcp/kent-mcp-call", "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c", "0700",
+            "adapters/mcp/kent-mcp-call", "31f4eb569b12d250dc64ffad5d9ed054563e9123dfe045feaabd3fab7af8a355", "0700",
         ),
         "bin/kent-mcp-list": (
             "adapters/mcp/kent-mcp-list", "0c7ad406ce1350c5de30de5f67d4db94d3098dd372e5884cf41ee42f913a4f02", "0700",
@@ -705,7 +705,7 @@ class InstallerTests(unittest.TestCase):
         ),
         "bin/mcp-common.sh": (
             "adapters/ordinary-r2/mcp-common.sh",
-            "124f8c6ca0feaa8739eb49cb66043f32df137d1ebb1b367a649bbe96df573279", "0600",
+            "9824f41d81bff705a70613992ba32e455f5c1932df1f797296eb3e37d0432d9f", "0600",
         ),
         "bin/profile_source.py": (
             "adapters/ordinary-r2/profile_source.py",
@@ -1055,6 +1055,422 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 2)
             self.assertIn("destination differs", refused.stderr)
             self.assertEqual(target.read_bytes(), original + b"\n# unexpected local change\n")
+
+
+class OrdinaryMcpWireTests(unittest.TestCase):
+    COMMON = ROOT / "adapters/ordinary-r2/mcp-common.sh"
+    INVOCATION = "b29333a1-a7d5-41ad-9be3-038a17fa4d96"
+    OWNER = "a" * 64
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        fixture = Path(directory.name)
+        self.reply = fixture / "reply"
+        self.helper = fixture / "fixture-adapter"
+        self.helper.write_text(
+            "#!/bin/sh\n"
+            "IFS= read -r request || exit 2\n"
+            'cat "$MCP_WIRE_REPLY"\n'
+            'exit "$MCP_WIRE_EXIT"\n'
+        )
+        self.helper.chmod(0o700)
+
+    def wire(self, reply, *, begin=False, helper_status=0):
+        self.reply.write_bytes(reply)
+        setup = """
+source "$1"
+fixture_adapter="$2"
+mcp_memory_adapter() { printf '%s\\n' "$fixture_adapter"; }
+"""
+        if begin:
+            operation = """
+mcp_workspace_path=/fixture
+mcp_binding_ref_json=''
+mcp_standalone_binding_json=''
+mcp_begin_invocation "$3" "$4" '{}' || exit $?
+printf '%s\\n' "$mcp_owner_token"
+"""
+        else:
+            operation = """mcp_memory_send_request '{}'"""
+        return subprocess.run(
+            ["bash", "-c", setup + operation, "_", str(self.COMMON), str(self.helper), self.INVOCATION, "d" * 64],
+            env={**os.environ, "MCP_WIRE_REPLY": str(self.reply), "MCP_WIRE_EXIT": str(helper_status)},
+            capture_output=True, timeout=15,
+        )
+
+    @staticmethod
+    def response(**result):
+        return json.dumps({"schema": "r2-mcp-response-v1", "result": result}, separators=(",", ":")).encode()
+
+    def test_raw_response_boundary(self):
+        valid = self.response(state="unknown")
+        maximum = valid + b" " * (65536 - len(valid))
+        for label, reply, status in (
+            ("ordinary", valid, 0),
+            ("exact limit", maximum, 0),
+            ("exact limit plus LF", maximum + b"\n", 0),
+            ("extra whitespace", maximum + b" \n", 2),
+            ("extra newline", maximum + b"\n\n", 2),
+            ("NUL", b"\0" + valid, 2),
+            ("invalid UTF-8", self.response(value="x").replace(b'"x"', b'"\xff"'), 2),
+            ("stream", valid + b"\n" + valid, 2),
+            ("trailing primitive", valid + b"\n1", 2),
+            ("duplicate key", valid.replace(b'"state"', b'"state":"finished","state"'), 2),
+            ("overflowing exponent", self.response(value="x").replace(b'"x"', b"1e999"), 2),
+        ):
+            with self.subTest(label=label):
+                result = self.wire(reply)
+                self.assertEqual(result.returncode, status, result.stderr)
+                if status == 0:
+                    self.assertEqual(json.loads(result.stdout), {"schema": "r2-mcp-response-v1",
+                                                                "result": {"state": "unknown"}})
+                else:
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(b"mcp_project_memory_invalid_response:", result.stderr)
+                    self.assertNotIn(b"1e999", result.stderr)
+
+        failed = self.wire(valid, helper_status=7)
+        self.assertEqual(failed.returncode, 7)
+        self.assertEqual(failed.stdout, b"")
+
+    def test_begin_requires_one_unambiguous_state_and_owner(self):
+        started = self.response(state="started", owner_token=self.OWNER)
+        unknown = self.response(state="unknown")
+        finished = self.response(state="finished")
+        for label, reply, status in (
+            ("started", started, 0),
+            ("finished", finished, 4),
+            ("unknown", unknown, 5),
+            ("several results", unknown + b"\n" + finished, 2),
+            ("duplicate grant", started + b"\n" + started, 2),
+            ("missing owner", self.response(state="started"), 2),
+            ("spurious owner", self.response(state="unknown", owner_token=self.OWNER), 2),
+            ("unrecognized state", self.response(state="invalid"), 2),
+        ):
+            with self.subTest(label=label):
+                result = self.wire(reply, begin=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, self.OWNER.encode() + b"\n" if status == 0 else b"")
+                if status:
+                    self.assertIn(b"read-invocation " + self.INVOCATION.encode(), result.stderr)
+
+
+class OrdinaryMcpContextTests(unittest.TestCase):
+    INVOCATION = OrdinaryMcpWireTests.INVOCATION
+    OWNER = OrdinaryMcpWireTests.OWNER
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.fixture = Path(directory.name).resolve()
+        self.home = self.fixture / "home"
+        self.workspace = self.fixture / "workspace"
+        self.bin = self.home / ".kent/bin"
+        self.runtime = self.fixture / "runtime"
+        for path in (self.bin, self.workspace, self.runtime):
+            path.mkdir(parents=True)
+        self.call = self.runtime / "kent-mcp-call"
+        self.call.write_bytes((ROOT / "adapters/mcp/kent-mcp-call").read_bytes())
+        self.call.chmod(0o700)
+        self.list = self.runtime / "kent-mcp-list"
+        self.list.write_bytes((ROOT / "adapters/mcp/kent-mcp-list").read_bytes())
+        self.list.chmod(0o700)
+        (self.runtime / "mcp-common.sh").write_bytes(OrdinaryMcpWireTests.COMMON.read_bytes())
+        self.policy_a, self.launcher_a, self.context_a = self.settings("a", "read-only")
+        self.policy_b, self.launcher_b, self.context_b = self.settings("b", "blocked")
+        self.executable(self.bin / "mcporter", 'printf "%s\\n" "$@" >"$FIXTURE/transport"\n'
+                        'echo call >>"$FIXTURE/transport-count"\n'
+                        'echo fixture-private-output\n')
+        helper = self.home / ".kent/ordinary-r2/bin/kent-project-memory"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["FIXTURE"])
+request = json.loads(sys.stdin.buffer.readline())
+operation = request["operation"]
+trace = root / "trace"
+past = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+with trace.open("a") as output:
+    print(json.dumps(request), file=output)
+if operation == "resolve-mcp":
+    number = 1 + sum(row["operation"] == operation for row in past)
+    event = f"resolve-{{number}}"
+    result = json.loads((root / (event if number == 1 else "resolve-2")).read_text())
+elif operation == "begin-invocation":
+    event = "begin"
+    result = {{"state": "started", "owner_token": {self.OWNER!r}}}
+elif operation == "finish-invocation":
+    event = "finish"
+    result = {{"state": "finished"}}
+else:
+    raise SystemExit(9)
+change = root / (event + "-change")
+if change.is_file():
+    with Path(change.read_text()).open("a") as target:
+        target.write("\\n# Updated fixture\\n")
+create = root / (event + "-create")
+if create.is_file():
+    target = Path(create.read_text())
+    target.write_text("#!/bin/sh\\necho blocked\\n")
+    target.chmod(0o700)
+if (root / (event + "-bad")).is_file():
+    print("fixture-private-malformed-reply")
+else:
+    print(json.dumps({{"schema": "r2-mcp-response-v1", "result": result}}))
+if (root / (event + "-exit")).is_file():
+    raise SystemExit(7)
+""")
+        helper.chmod(0o700)
+
+    @staticmethod
+    def executable(path, body):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o700)
+
+    def settings(self, label, result):
+        settings = self.fixture / label
+        mcp = settings / ".kent/adapters/mcp"
+        mcp.mkdir(parents=True)
+        policy, launcher = mcp / "policy", mcp / "custom"
+        self.executable(policy, f'echo {label} >>"$FIXTURE/policy-runs"\necho {result}\n')
+        self.executable(launcher, "exit 0\n")
+        context = {"mode": "r2", "binding_ref": {
+            "path": "/fixture/task.json", "sha256": "b" * 64,
+        }, "settings_root": str(settings), "settings_project_key": "appsome",
+            "settings_mcp_servers": {"custom": ".kent/adapters/mcp/custom"}}
+        return policy, launcher, context
+
+    def invoke(self, first, second, *args, target="custom.inspect", ledger=True, listing=False,
+               output=("--quiet",), **environ):
+        for index, context in enumerate([first, second], start=1):
+            (self.fixture / f"resolve-{index}").write_text(json.dumps(context))
+        for name in ("trace", "transport", "transport-count", "policy-runs"):
+            (self.fixture / name).unlink(missing_ok=True)
+        env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "FIXTURE": str(self.fixture), **environ}
+        env.pop("KENT_TASK_ID", None)
+        if "--save-raw" in args or listing:
+            output = ()
+        invocation = ["--invocation-id", self.INVOCATION] if ledger else []
+        return subprocess.run(
+            [str(self.list if listing else self.call), target, *output, *invocation, *args],
+            cwd=self.workspace, env=env, capture_output=True, timeout=20,
+        )
+
+    def requests(self):
+        return [json.loads(line) for line in (self.fixture / "trace").read_text().splitlines()]
+
+    def assert_operations(self, *operations):
+        self.assertEqual([row["operation"] for row in self.requests()], list(operations))
+
+    def assert_no_transport(self):
+        self.assertFalse((self.fixture / "transport").exists())
+        self.assertFalse((self.workspace / "build/mcp-cache").exists())
+        self.assertFalse((self.workspace / ".todo").exists())
+
+    def assert_single_transport(self):
+        self.assertEqual((self.fixture / "transport-count").read_text(), "call\n")
+
+    def test_one_context_selects_policy_and_transport(self):
+        drift = self.invoke(self.context_a, self.context_b, "--save-raw")
+        self.assert_operations("resolve-mcp", "resolve-mcp")
+        self.assertEqual(drift.returncode, 2, drift.stderr)
+        self.assertEqual(drift.stdout, b"")
+        self.assertIn(b"mcp_authorization_changed:", drift.stderr)
+        self.assertEqual((self.fixture / "policy-runs").read_text(), "a\n")
+        self.assert_no_transport()
+
+        allowed = self.invoke(self.context_a, self.context_a)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout, b"")
+        self.assert_operations("resolve-mcp", "resolve-mcp", "begin-invocation", "finish-invocation")
+        self.assertEqual((self.fixture / "policy-runs").read_text(), "a\n")
+        self.assertIn(str(self.launcher_a), (self.fixture / "transport").read_text().splitlines())
+        self.assert_single_transport()
+
+        denied = self.invoke(self.context_b, self.context_b)
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn(b"mcp_policy_blocked:", denied.stderr)
+        self.assert_operations("resolve-mcp")
+        self.assert_no_transport()
+
+    def test_authenticated_projection_compares_canonical_values(self):
+        matching = {**self.context_a, "settings_mcp_servers": {
+            **self.context_a["settings_mcp_servers"], "other": ".kent/adapters/mcp/other",
+        }}
+        reordered = {**matching, "binding_ref": dict(reversed(list(matching["binding_ref"].items()))),
+                     "settings_mcp_servers": dict(reversed(list(matching["settings_mcp_servers"].items())))}
+        result = self.invoke(matching, reordered, "--task-locator", "fixture-native-task")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_single_transport()
+        self.assertTrue(all(row["task_locator"] == "fixture-native-task" for row in self.requests()))
+        for label, changed in (
+            ("mode", {**matching, "mode": "legacy"}),
+            ("binding", {**matching, "binding_ref": {**matching["binding_ref"], "sha256": "c" * 64}}),
+            ("key", {**matching, "settings_project_key": "another-project"}),
+            ("declaration omitted", {k: v for k, v in matching.items() if k != "settings_mcp_servers"}),
+            ("declaration changed", {**matching, "settings_mcp_servers": {}}),
+        ):
+            with self.subTest(label=label):
+                result = self.invoke(matching, changed)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"mcp_authorization_changed:", result.stderr)
+                self.assert_operations("resolve-mcp", "resolve-mcp")
+                self.assert_no_transport()
+
+    def test_changed_local_inputs_fail_before_ledger_start(self):
+        config = self.fixture / "explicit-config.json"
+        for path in (self.policy_a, self.launcher_a, config, self.bin / "mcporter"):
+            with self.subTest(path=path.name):
+                config.write_text("{}")
+                (self.fixture / "resolve-2-change").write_text(str(path))
+                result = self.invoke(self.context_a, self.context_a, MCP_CONFIG_PATH=str(config))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"mcp_authorization_changed:", result.stderr)
+                self.assert_operations("resolve-mcp", "resolve-mcp")
+                self.assertEqual((self.fixture / "policy-runs").read_text(), "a\n")
+                self.assert_no_transport()
+
+    def test_post_begin_drift_settles_against_original_binding_and_owner(self):
+        (self.fixture / "begin-change").write_text(str(self.launcher_a))
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                if uncertain:
+                    (self.fixture / "finish-bad").touch()
+                result = self.invoke(self.context_a, self.context_a, "--save-raw")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"mcp_authorization_changed:", result.stderr)
+                self.assertNotIn(self.OWNER.encode(), result.stderr)
+                self.assertNotIn(b"fixture-private", result.stderr)
+                self.assertEqual(b"read-invocation " + self.INVOCATION.encode() in result.stderr, uncertain)
+                self.assert_operations("resolve-mcp", "resolve-mcp", "begin-invocation", "finish-invocation")
+                finished = self.requests()[-1]
+                self.assertEqual(finished["binding_ref"], self.context_a["binding_ref"])
+                self.assertEqual(finished["invocation_id"], self.INVOCATION)
+                self.assertEqual(finished["owner_token"], self.OWNER)
+                self.assertEqual(finished["exit_code"], 2)
+                self.assertEqual(finished["error_code"], "mcp_authorization_changed")
+                self.assertIsNone(finished["object_sha256"])
+                self.assert_no_transport()
+
+    def test_uncertain_finish_after_transport_retains_invocation_for_reconciliation(self):
+        for failure in ("finish-bad", "finish-exit"):
+            marker = self.fixture / failure
+            marker.touch()
+            for kind, output in (("safe", ("--digest-output",)), ("raw", ()), ("list", ())):
+                with self.subTest(failure=failure, kind=kind):
+                    listing = kind == "list"
+                    result = self.invoke(self.context_a, self.context_a, listing=listing, output=output,
+                                         target="custom" if listing else "custom.inspect")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                    self.assert_single_transport()
+                    self.assert_operations(*(["resolve-mcp"] * (1 if listing else 2)),
+                                           "begin-invocation", "finish-invocation")
+                    self.assertIn(b"read-invocation " + self.INVOCATION.encode(), result.stderr)
+                    self.assertIn(b"do not replay", result.stderr)
+                    self.assertNotIn(self.OWNER.encode(), result.stderr)
+                    self.assertNotIn(b"fixture-private", result.stderr)
+            marker.unlink()
+
+    def test_policy_resolution_and_classification_fail_closed(self):
+        for label, contents, mode, diagnostic in (
+            ("missing required", None, 0, b"mcp_policy_hook_failed:"),
+            ("non-executable required", "echo read-only\n", 0o600, b"mcp_policy_hook_failed:"),
+            ("execution failure", "echo fixture-private >&2; exit 7\n", 0o700, b"mcp_policy_hook_failed:"),
+            ("unknown result", "echo fixture-private\n", 0o700, b"mcp_policy_invalid:"),
+            ("NUL in result", "printf 'read-\\000only\\n'\n", 0o700, b"mcp_policy_invalid:"),
+            ("policy changes itself", 'echo "#" >>"$0"; echo read-only\n', 0o700,
+             b"mcp_authorization_changed:"),
+        ):
+            with self.subTest(label=label):
+                if contents is None:
+                    self.policy_a.unlink()
+                else:
+                    self.executable(self.policy_a, contents)
+                    self.policy_a.chmod(mode)
+                result = self.invoke(self.context_a, self.context_a)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn(b"fixture-private", result.stderr)
+                self.assert_operations("resolve-mcp")
+                self.assert_no_transport()
+        for index in (1, 2):
+            with self.subTest(malformed_resolution=index):
+                malformed = self.fixture / f"resolve-{index}-bad"
+                malformed.touch()
+                self.executable(self.policy_a, "echo read-only\n")
+                result = self.invoke(self.context_a, self.context_a)
+                malformed.unlink()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(b"fixture-private", result.stderr)
+                self.assert_operations(*(["resolve-mcp"] * index))
+                self.assert_no_transport()
+
+    def test_optional_absence_and_empty_required_policy_inherit(self):
+        kit = {**self.context_a, "settings_root": str(self.fixture / "kit"),
+               "settings_project_key": "kent-engineering-kit", "settings_mcp_servers": {}}
+        candidate = self.workspace / ".kent/adapters/mcp/policy"
+        candidate.parent.mkdir(parents=True)
+        self.executable(self.policy_a, "exit 0\n")
+        for context in (kit, self.context_a):
+            with self.subTest(project=context["settings_project_key"]):
+                result = self.invoke(context, context, target="figma.get_fixture")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_single_transport()
+        (self.fixture / "resolve-2-create").write_text(str(candidate))
+        result = self.invoke(kit, kit, target="figma.get_fixture")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"mcp_authorization_changed:", result.stderr)
+        self.assert_operations("resolve-mcp", "resolve-mcp")
+        self.assert_no_transport()
+
+    def test_legacy_dispatch_also_confirms_context(self):
+        legacy = {"mode": "legacy"}
+        stable = self.invoke(legacy, legacy, target="figma.get_fixture", ledger=False)
+        self.assertEqual(stable.returncode, 0, stable.stderr)
+        self.assert_operations("resolve-mcp", "resolve-mcp")
+        self.assert_single_transport()
+        drift = self.invoke(legacy, self.context_a, target="figma.get_fixture", ledger=False)
+        self.assertEqual(drift.returncode, 2, drift.stderr)
+        self.assertIn(b"mcp_authorization_changed:", drift.stderr)
+        self.assert_operations("resolve-mcp", "resolve-mcp")
+        self.assert_no_transport()
+
+    def test_required_appsome_inherit_uses_mobile_policy_and_exact_target(self):
+        self.executable(self.policy_a, 'echo a >>"$FIXTURE/policy-runs"\necho inherit\n')
+        config = self.fixture / "mobile-config.json"
+        config.write_text("{}")
+        for action, approval, status in (("tree", (), 0), ("tap_text", (), 2),
+                                         ("tap_text", ("--allow-mutate",), 0)):
+            with self.subTest(action=action, approval=approval):
+                result = self.invoke(self.context_a, self.context_a, "platform=android",
+                                     "deviceId=fixture-serial", f"action={action}", *approval,
+                                     target="mobile.ui", MCPORTER_CONFIG=str(config))
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(b"fixture-private", result.stderr)
+                self.assertEqual((self.fixture / "policy-runs").read_text(), "a\n")
+                if status:
+                    self.assertIn(b"mutating_mcp_requires_allow:", result.stderr)
+                    self.assert_operations("resolve-mcp")
+                    self.assert_no_transport()
+                else:
+                    self.assert_single_transport()
+                    self.assertEqual((self.fixture / "transport").read_text().splitlines(), [
+                        "--config", str(config), "--root", str(self.workspace), "call", "mobile.ui",
+                        "platform=android", "deviceId=fixture-serial", f"action={action}",
+                    ])
 
 
 class KitWorkflowEntryTests(unittest.TestCase):

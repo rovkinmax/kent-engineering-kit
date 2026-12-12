@@ -285,6 +285,34 @@ and preserves CAS, namespaces, immutable revisions, retry and privacy guards.
 Standalone MCP keeps its explicit standalone binding and native
 project/primary verification; it does not impersonate native Task ownership.
 
+An ordinary MCP call selects its policy and launcher from one authenticated
+context. A required policy must run successfully; `inherit` and an empty
+classification defer to built-in rules, including mobile mutation approval.
+Before beginning an invocation, the wrapper confirms the binding and
+selected inputs. After acquiring ownership, it checks the selected files
+again before dispatch. A change at that point is recorded as
+`mcp_authorization_changed` with a null artifact. For an uncertain begin or
+finish, use `read-invocation` with the printed ID for reconciliation. Keep
+that ID and avoid replaying the call.
+
+Coordinate a quiet window for updates and restoration of runtime files,
+Settings executables and configs. Include in-flight calls and Serena lock
+waits. The checks cover selected files; code loaded by a launcher or policy
+is part of the deployment boundary. New wrapper invocations load the
+selected runtime without a daemon restart.
+
+Approve adoption and rollback against exact file manifests and modes for
+both versions. `--apply` verifies an exact existing `bin`; replacing a
+previous verified `bin` requires a separately approved filesystem
+transition. Verify the staged runtime, retain the previous directory and
+preserve enrollments and task data, including invocation receipts. Settle
+in-flight work before switching or restoring `bin`. Qualify the public
+symlink and its backing checkout separately, since changing the checkout
+changes the public executable bytes. In disposable fixtures, verify both
+directions against the strict publication inventory and bound core/Janitor
+closure. Include retained consumers and settled receipts in the rollback
+check, and defer an incompatible or ambiguous transition.
+
 Ordinary storage does not run `inspect-delivery-source` or require current
 publication refs/ancestry, whole-profile/Kit/helper parity, graph-artifact
 equality or a receipt-pinned core digest. These historical declarations do

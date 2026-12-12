@@ -22,7 +22,7 @@ FILES = {
     ),
     "bin/kent-mcp-call": (
         "adapters/mcp/kent-mcp-call",
-        "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c", 0o700,
+        "31f4eb569b12d250dc64ffad5d9ed054563e9123dfe045feaabd3fab7af8a355", 0o700,
     ),
     "bin/kent-mcp-list": (
         "adapters/mcp/kent-mcp-list",
@@ -30,7 +30,7 @@ FILES = {
     ),
     "bin/mcp-common.sh": (
         "adapters/ordinary-r2/mcp-common.sh",
-        "124f8c6ca0feaa8739eb49cb66043f32df137d1ebb1b367a649bbe96df573279", 0o600,
+        "9824f41d81bff705a70613992ba32e455f5c1932df1f797296eb3e37d0432d9f", 0o600,
     ),
     "bin/profile_source.py": (
         "adapters/ordinary-r2/profile_source.py",
