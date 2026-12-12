@@ -1793,6 +1793,7 @@ def _ruby_normalizer() -> str:
         if not stat.S_ISREG(path_before.st_mode) or path_before.st_nlink != 1:
             raise ValueError("normalizer asset is not a regular file")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
         flags |= getattr(os, "O_CLOEXEC", 0)
         descriptor = os.open(asset_path, flags)
         descriptor_before = os.fstat(descriptor)

@@ -31,13 +31,51 @@ HISTORICAL_REVISIONS = {
 
 
 def git_bytes(*arguments: str) -> bytes:
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_")
+    }
+    environment.update({
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+    })
     return subprocess.run(
         ["git", *arguments],
         cwd=ROOT,
+        env=environment,
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ).stdout
+
+
+def git_tree_paths(revision: str) -> set[str]:
+    return {
+        line.split("\t", 1)[1]
+        for line in git_bytes("ls-tree", "-r", revision).decode().splitlines()
+    }
+
+
+class RubySourceCohortFixtureTest(unittest.TestCase):
+    def test_inline_and_asset_backed_shapes_are_supported_by_the_audit(self) -> None:
+        inline = ast.parse(
+            'def _ruby_normalizer():\n    return r"""historical ruby"""\n'
+        )
+        inline_value = inline.body[0].body[0].value
+        self.assertIsInstance(inline_value, ast.Constant)
+        self.assertEqual(inline_value.value, "historical ruby")
+
+        extracted = ast.parse(
+            'def _ruby_normalizer():\n'
+            '    return Path(__file__).with_name("ci_contract_ruby.rb").read_text()\n'
+        )
+        extracted_value = extracted.body[0].body[0].value
+        self.assertIsInstance(extracted_value, ast.Call)
+        self.assertIn(
+            "ci_contract_ruby.rb",
+            ast.unparse(extracted_value),
+        )
 
 
 @unittest.skipUnless(
@@ -70,22 +108,7 @@ class HistoricalRubySourceContractTest(unittest.TestCase):
                     hashlib.sha256(program.encode("utf-8")).hexdigest(),
                     INLINE_RUBY_SHA256,
                 )
-                self.assertNotEqual(
-                    subprocess.run(
-                        ["git", "cat-file", "-e", f"{revision}:workflowkit/ci_contract_ruby.rb"],
-                        cwd=ROOT,
-                        check=False,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    ).returncode,
-                    0,
-                )
+                tree_paths = git_tree_paths(revision)
+                self.assertNotIn("workflowkit/ci_contract_ruby.rb", tree_paths)
                 for path, expected in expected_paths.items():
-                    result = subprocess.run(
-                        ["git", "cat-file", "-e", f"{revision}:{path}"],
-                        cwd=ROOT,
-                        check=False,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    self.assertEqual(result.returncode == 0, expected, path)
+                    self.assertEqual(path in tree_paths, expected, path)
