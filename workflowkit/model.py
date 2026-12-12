@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import re
 
@@ -258,10 +259,90 @@ class WorkflowSpec:
                 raise SpecError(
                     f"fan-out transition group {group_key!r} uses multiple Joins"
                 )
+        self._validate_prompt_parameters(node_by_key, groups, outgoing)
+
+    def _validate_prompt_parameters(
+        self,
+        nodes: dict[str, NodeSpec],
+        groups: dict[tuple[str, str], list[EdgeSpec]],
+        outgoing: dict[str, list[EdgeSpec]],
+    ) -> None:
+        join_fields: dict[str, dict[str, str]] = {
+            node.key: {} for node in self.nodes if node.kind == "join"
+        }
+        for edge in self.edges:
+            if edge.target not in join_fields:
+                continue
+            owners = join_fields[edge.target]
+            for parameter in edge.parameters:
+                if parameter.purpose != "ordinary":
+                    continue
+                owner = owners.setdefault(parameter.key, edge.transition)
+                if owner != edge.transition:
+                    raise SpecError(
+                        f"Join {edge.target!r} parameter {parameter.key!r} is produced by "
+                        f"multiple transitions ({owner!r}, {edge.transition!r})"
+                    )
+
+        def fields(edge: EdgeSpec) -> set[str]:
+            if nodes[edge.source].kind == "join":
+                return set(join_fields[edge.source])
+            return {parameter.key for parameter in edge.parameters}
+
+        group_fields = {
+            transition: set().union(*(fields(edge) for edge in edges))
+            for (_, transition), edges in groups.items()
+        }
+        start = next(node.key for node in self.nodes if node.kind == "start")
+        reachable = _reachable_nodes(start, outgoing)
+        without_transition: dict[str, set[str]] = {}
+        for edge in self.edges:
+            for expression in _template_placeholders(edge.prompt or "", edge.key):
+                namespace, *path = expression[1:].split(".")
+                if namespace != "Params":
+                    continue
+                subject = f"edge {edge.key!r} placeholder {expression!r}"
+                if len(path) == 1:
+                    if path[0] != "commentary" and path[0] not in fields(edge):
+                        raise SpecError(f"{subject} references an unknown transition parameter")
+                elif len(path) == 2:
+                    transition, parameter = path
+                    if transition not in group_fields:
+                        raise SpecError(f"{subject} references an unknown transition {transition!r}")
+                    # Native resolves Session references with branch and role context.
+                    if parameter == "session_id":
+                        continue
+                    if transition not in without_transition:
+                        without_transition[transition] = _reachable_nodes(start, outgoing, transition)
+                    if edge.source not in reachable or edge.source in without_transition[transition]:
+                        raise SpecError(f"{subject}: transition {transition!r} is not guaranteed to precede it")
+                    if parameter != "commentary" and parameter not in group_fields[transition]:
+                        raise SpecError(f"{subject}: transition {transition!r} does not declare {parameter!r}")
+                else:
+                    raise SpecError(f"{subject} must name a transition parameter or a prior transition and parameter")
+
+
+def _reachable_nodes(
+    start: str, outgoing: dict[str, list[EdgeSpec]], excluded_transition: str | None = None,
+) -> set[str]:
+    pending = [start]
+    visited: set[str] = set()
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        pending.extend(edge.target for edge in outgoing.get(node, ()) if edge.transition != excluded_transition)
+    return visited
 
 
 def validate_template_placeholders(prompt: str, edge_key: str) -> None:
     """Validate the bounded field-path templates used by generated prompts."""
+    for _ in _template_placeholders(prompt, edge_key):
+        pass
+
+
+def _template_placeholders(prompt: str, edge_key: str) -> Iterator[str]:
     cursor = 0
     while True:
         opening = prompt.find("{{", cursor)
@@ -288,6 +369,7 @@ def validate_template_placeholders(prompt: str, edge_key: str) -> None:
             raise SpecError(
                 f"edge {edge_key!r} contains a malformed template placeholder"
             )
+        yield expression
 
 
 def validate_model_key(key: str, label: str) -> None:

@@ -1,0 +1,62 @@
+{
+  "baseline": "6b354aab286b3a581d485bc13b2a5ee7642ad7fc",
+  "serialization": "UTF-8 JSON; sorted object keys; compact separators; native projection uses sequential UUIDs",
+  "specimens": {
+    "kit_team_schema3": {
+      "input": "example profile; default fresh writer",
+      "spec": "f57079bad1d62466792badeba883c0a87f73d59b484b98cbe548df0206f45ac9",
+      "projection": "36ae76c411f5a930208cdcd07f42e48709ab772147cc95639c1545f99d529cd0"
+    },
+    "kit_team_complexity": {
+      "input": "example profile; continuous writer and complexity selection",
+      "spec": "87652e9ade74de68f6d7515d954b084bf720f73c6eb8402a0158d5ef1b6017b1",
+      "projection": "b441e9ae466b813dc68c441d882457a4f1a29651f51e9a766cc7ee8fe139a072"
+    },
+    "kit_source_ci_v2": {
+      "input": "schema 4 source CI v2 fixture",
+      "spec": "9ab2c4d9a30c2221d68ba604aeae3063751225f662f9df28fae137a5f0b52964",
+      "projection": "ce4765b1ef53a1f3b543bd3a354314bfcdced1d7e39cee3769666dedd9f83457"
+    },
+    "kit_schema4_ci_off": {
+      "input": "schema 4 runtime v2 fixture; CI monitoring and wait_ci disabled",
+      "spec": "8f7d6beef4dada47f650e759dcfd71a15ea89d26ef08bb63db2ca770ef13826c",
+      "projection": "d69209707db165e59e6b3e6f5bc6acf9dd6151c14e57abd58a3f8f9a355ffb0d"
+    },
+    "kit_canary": {
+      "input": "example profile; Canary v1",
+      "spec": "49b7297c9f1b4879e2bec2ccb3825ff7deda79547529f18ef9ba12ded5bc4f68",
+      "projection": "8e61adb20ef20790e7e942e54a83340d5fd19e3ac8bdd6d9e984232544ff20c0"
+    },
+    "kit_smoke_lab": {
+      "input": "example profile; Smoke Lab with default name",
+      "spec": "999219e55cb88250dda29ba05a35a58565b2ef49236a479d14a8c7f7685448a5",
+      "projection": "5533eecbdb9409b5e8d775699402f96fbbbda8a7a2a4b91b9421194b60a7b73a"
+    },
+    "kit_current_legacy": {
+      "input": "tracked Kit profile; current Kit Development builder",
+      "spec": "b0f2b5ee029be7349131e79f1c1d8a09a7a2b5c7f49fa34bffebcddb1dfe484c",
+      "projection": "191ba1432beb0794b6ed39bf951ae0bba26fcc3de7e870e731d5e49408fd968e"
+    },
+    "kit_ready_lite": {
+      "input": "tracked ready Lite package",
+      "spec": "e1508047cada94e6bb11c267470075d293fda9cd35275d86f71c997c7b2b8f6b",
+      "projection": "47b0cc69be9f37334bc499c795d5bb1dc0b318cb2efece950389b2c5ed6ef850"
+    }
+  },
+  "synthetic_identity": {
+    "node_groups": [],
+    "nodes": [
+      ["done", "node-done"],
+      ["backlog", "node-backlog"],
+      ["implement", "node-implement"]
+    ],
+    "transition_groups": [
+      ["finish", "group-finish", "node-implement"],
+      ["start", "group-start", "node-backlog"]
+    ],
+    "edges": [
+      ["implement_done", "edge-done", "group-finish", "node-done"],
+      ["start_implement", "edge-start", "group-start", "node-implement"]
+    ]
+  }
+}
