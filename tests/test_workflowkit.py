@@ -1450,28 +1450,28 @@ class WorkflowKitTest(unittest.TestCase):
             "root": "gpt-6.2-sol",
             "reviewer": "gpt-6-luna",
             "default": "gpt-6.2-sol",
-            "defaultExtra": "gpt-6.2-astra",
+            "defaultExtra": "gpt-6.3-astra",
             "fast": "gpt-6-luna",
             "compliance_reviewer": "gpt-6-luna",
             "researcher": "gpt-6.2-sol",
             "reference-researcher": "gpt-6.2-sol",
-            "ui-reviewer": "gpt-6.2-astra",
-            "domain-reviewer": "gpt-6.2-astra",
-            "quality-reviewer": "gpt-6.2-astra",
-            "standards-reviewer": "gpt-6.2-astra",
-            "spec-reviewer": "gpt-6.2-astra",
-            "architecture-designer": "gpt-6.2-astra",
-            "grill": "gpt-6.2-astra",
+            "ui-reviewer": "gpt-6.3-astra",
+            "domain-reviewer": "gpt-6.3-astra",
+            "quality-reviewer": "gpt-6.3-astra",
+            "standards-reviewer": "gpt-6.3-astra",
+            "spec-reviewer": "gpt-6.3-astra",
+            "architecture-designer": "gpt-6.3-astra",
+            "grill": "gpt-6.3-astra",
             "task-supervisor": "gpt-6.2-sol",
             "implementation-worker": "gpt-6-luna",
             "implementation-simple": "gpt-5.6-luna",
             "implementation-complex": "gpt-6.2-sol",
-            "complexity-planner": "gpt-6.2-astra",
+            "complexity-planner": "gpt-6.3-astra",
             "fix-worker": "gpt-6.2-sol",
             "build-doctor": "gpt-6.2-sol",
             "workflow-gate": "gpt-6-luna",
             "runtime-smoke-tester": "gpt-6.2-sol",
-            "release-manager": "gpt-6.2-astra",
+            "release-manager": "gpt-6.3-astra",
             "delivery-operator": "gpt-6-luna",
             "ci-monitor": "gpt-6-luna",
             "release-decision": "gpt-6-luna",
@@ -1485,7 +1485,7 @@ class WorkflowKitTest(unittest.TestCase):
         }
         luna_roles = luna_selectors.intersection(roles)
         astra_selectors = {
-            name for name, model in expected_models.items() if model == "gpt-6.2-astra"
+            name for name, model in expected_models.items() if model == "gpt-6.3-astra"
         }
         astra_roles = astra_selectors.intersection(roles)
         expected_reasoning = {
@@ -1740,7 +1740,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 planner["model_context_window"],
                 planner["context_compaction_threshold_tokens"],
             ),
-            ("gpt-6.2-astra", "medium", 400000, 360000),
+            ("gpt-6.3-astra", "medium", 400000, 360000),
         )
         first_entry = edges["plan_contract_implement"]
         revalidation = edges["implement_revalidate"]
