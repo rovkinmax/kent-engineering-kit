@@ -33,7 +33,7 @@ model_verbosity = "low"
 
 # Model-switched roles need explicit budgets to override Kent's catalog defaults.
 [subagents.defaultExtra]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 thinking_level = "low"
@@ -96,7 +96,7 @@ edit = false
 
 [subagents.ui-reviewer]
 description = "Read-only review of UI state, rendering, interactions, accessibility, and performance."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/ui-reviewer.md"
@@ -112,7 +112,7 @@ edit = false
 
 [subagents.domain-reviewer]
 description = "Read-only review of domain boundaries, mapping, invariants, persistence, and API semantics."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/domain-reviewer.md"
@@ -128,7 +128,7 @@ edit = false
 
 [subagents.quality-reviewer]
 description = "Broad read-only review for defects, regressions, specification gaps, and test coverage."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/quality-reviewer.md"
@@ -144,7 +144,7 @@ edit = false
 
 [subagents.standards-reviewer]
 description = "Read-only review against repository instructions, architecture, and engineering standards."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/standards-reviewer.md"
@@ -160,7 +160,7 @@ edit = false
 
 [subagents.spec-reviewer]
 description = "Read-only review of a change against its specification and acceptance criteria."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/spec-reviewer.md"
@@ -176,7 +176,7 @@ edit = false
 
 [subagents.architecture-designer]
 description = "Read-only design of alternative module interfaces, seams, and migration strategies."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/architecture-designer.md"
@@ -192,7 +192,7 @@ edit = false
 
 [subagents.grill]
 description = "Read-only decision stress-testing and bounded cross-Session criticism."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/grill.md"
@@ -270,7 +270,7 @@ edit = false
 
 [subagents.complexity-planner]
 description = "Opt-in planner role for implementation complexity and revalidation."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 thinking_level = "medium"
@@ -340,7 +340,7 @@ edit = false
 
 [subagents.release-manager]
 description = "Conservative release preparation, publication, tagging, and external release-state management."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_context_window = 400000
 context_compaction_threshold_tokens = 360000
 system_prompt_file = "agents/release-manager.md"
