@@ -13,6 +13,12 @@ import test_project_memory as fixtures
 
 KIT = Path(__file__).resolve().parents[1]
 CLI = KIT / "scripts/kent-memory"
+NATIVE_UUID = "594b5179-2800-43f2-a538-1b103689c4b1"
+FOREIGN_UUID = "12623877-6a8d-47f9-8361-03943ac54f14"
+HISTORICAL_ID = f"project-{NATIVE_UUID}"
+TASK_ID = "task-native"
+SHORT_ID = "OSM-130"
+WORKSPACE_ID = "workspace-test"
 
 # Keep the native control-plane trust seam at the OS boundary: use the actual
 # qualification/recheck and subprocess runner, substitute fixture listener and
@@ -78,7 +84,128 @@ class KentMemoryTests(unittest.TestCase):
                 "v2_binding_sha256": hashlib.sha256(f.installation_binding_path.read_bytes()).hexdigest(),
             }))
             self.enrollment.chmod(0o600)
+        self.native_cli()
         return f.store
+
+    def native_cli(self, *, version=b"2.14.0\n", version_exit=0, version_timeout=False):
+        """Place a disposable version handler in front of the existing fixture CLI."""
+        f = self.f
+        f._write_adapter_fake_kent()
+        kent = f.bin / "kent"
+        shebang, body = kent.read_text().split("\n", 1)
+        modern = ""
+        trace = ""
+        if hasattr(self, "inventory"):
+            inventory = Path(f.temp.name) / "project-inventory.json"
+            inventory.write_bytes(self.inventory)
+            trace = f"""\
+with open({str(f.native_command_log)!r}, 'a', encoding='utf-8') as output:
+    output.write(json.dumps(args) + '\\n')
+"""
+            lookup = self.project_lookup
+            foreign = {
+                **f.native_task, "summary": {
+                    **f.native_task["summary"], "project_id": FOREIGN_UUID, "id": "task-foreign",
+                },
+            }
+            modern = f"""
+if args[:2] == ['project', 'list']:
+    if args != ['project', 'list', '--json']:
+        sys.exit(97)
+    from pathlib import Path
+    sys.stdout.buffer.write(Path({str(inventory)!r}).read_bytes())
+    sys.exit(0)
+if args[:2] == ['project', 'workspaces']:
+    if args[2:5] != ['--project', {NATIVE_UUID!r}, '--offset'] or args[6:] != ['--limit', '100', '--json']:
+        sys.exit(97)
+    sys.stdout.buffer.write({self.workspace_pages!r}[int(args[5])])
+    sys.exit(0)
+if args[:2] == ['project', {str(f.project)!r}]:
+    if args[2:] not in (['--json'], ['--project', {NATIVE_UUID!r}, '--json']):
+        sys.exit(97)
+    sys.stdout.buffer.write({lookup!r} if args[2:] == ['--json'] else {self.primary_lookup!r})
+    sys.exit(0)
+if len(args) == 6 and args[:2] == ['task', 'show']:
+    if args[3:] != ['--project', {NATIVE_UUID!r}, '--json']:
+        sys.exit(97)
+    if args[2] not in ({TASK_ID!r}, {SHORT_ID!r}, 'task-foreign'):
+        sys.exit(1)
+    if {self.mutate_on_task!r}:
+        from pathlib import Path
+        destination = Path({self.mutate_on_task!r})
+        destination.write_bytes(b'{{}}')
+        destination.chmod(0o600)
+    print(json.dumps({foreign!r} if args[2] == 'task-foreign' else {f.native_task!r}))
+    sys.exit(0)
+"""
+        kent.write_text(shebang + f"""
+import json, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    with open({str(f.native_command_log)!r}, 'a', encoding='utf-8') as output:
+        output.write(json.dumps(args) + '\\n')
+    sys.stdout.buffer.write({version!r})
+    sys.stdout.buffer.flush()
+    if {version_timeout!r}:
+        import time
+        time.sleep(10)
+    sys.exit({version_exit!r})
+{trace}
+{modern}
+""" + body)
+
+    def prepare_modern(self, *, external=False, historical=False, adopted=True, legacy=False):
+        store = self.prepare(external=external, adopted=False, legacy=legacy)
+        f = self.f
+        selected = HISTORICAL_ID if historical else NATIVE_UUID
+        f.receipt["project_id"] = selected
+        f.pin_adapter_receipt()
+        f.installation_binding["project_id"] = selected
+        current_binding = f.installation_binding_path
+        f.installation_binding_path = current_binding.with_name(f"{selected}.json")
+        current_binding.unlink()
+        f.write_adapter_binding()
+        if external:
+            enrollment = json.loads(self.enrollment.read_bytes())
+            enrollment.update(project_id=selected,
+                              v2_binding_sha256=hashlib.sha256(f.installation_binding_path.read_bytes()).hexdigest())
+            self.enrollment.unlink()
+            self.enrollment = self.enrollment.with_name(f"{selected}.json")
+            self.enrollment.write_text(json.dumps(enrollment))
+            self.enrollment.chmod(0o600)
+        if adopted:
+            f.store.initialize_task(SHORT_ID, "task-native-uid", [
+                {"namespace": "kent", "project_id": selected, "task_id": TASK_ID},
+            ])
+        f.native_task["summary"].update(project_id=NATIVE_UUID, source_workspace_id=WORKSPACE_ID, done=True)
+        f.native_task["project"]["project_key"] = "OSM"
+        self.primary_row = {
+            "workspace_id": WORKSPACE_ID, "display_name": "Fixture", "root_path": str(f.project), "is_default": True,
+        }
+        self.projects = [
+            {"project_id": NATIVE_UUID, "project_key": "OSM", "display_name": "Fixture", "root_path": str(f.project)},
+            {"project_id": FOREIGN_UUID, "project_key": "EXT", "display_name": "Another",
+             "root_path": str(f.kit)},
+        ]
+        self.inventory = json.dumps(self.projects).encode()
+        self.project_lookup = self.primary_lookup = json.dumps(
+            {"project_id": NATIVE_UUID, "project_key": "OSM"},
+        ).encode()
+        self.workspace_pages = {0: self.page(0, [self.primary_row])}
+        self.mutate_on_task = ""
+        self.native_cli(version=b"2.15.0\n")
+        return store
+
+    def page(self, offset, rows, **fields):
+        return json.dumps({"project_id": NATIVE_UUID, "offset": offset, "workspaces": rows, **fields}).encode()
+
+    def calls(self):
+        log = self.f.native_command_log
+        if not log.exists():
+            return []
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        log.unlink()
+        return calls
 
     def call(self, *args, body=b"", cwd=None):
         return subprocess.run(
@@ -136,7 +263,7 @@ class KentMemoryTests(unittest.TestCase):
         self.refused(b"digest mismatch", *command, cwd=self.f.home)
         self.refused(b"invalid revision digest", *command[:-1], "../object")
         native = [json.loads(line) for line in self.f.native_command_log.read_text().splitlines()]
-        self.assertTrue(all(call[0] in {"task", "project"} for call in native))
+        self.assertTrue(all(call[0] in {"--version", "task", "project"} for call in native))
         self.assertTrue(all(call[:2] == ["task", "show"] for call in native if call[0] == "task"))
 
     def test_inline_round_trip(self):
@@ -144,6 +271,203 @@ class KentMemoryTests(unittest.TestCase):
 
     def test_external_round_trip(self):
         self.round_trip(external=True)
+
+    def modern_round_trip(self, *, external, historical):
+        store = self.prepare_modern(external=external, historical=historical)
+        text = "Historical — café\r\n"
+        revision = store.publish("knowledge/notes", None, text)
+        store.publish(f"tasks/{SHORT_ID}/notes", None, text)
+        data = b"\x00\xffterminal attachment\r\n"
+        digest = store.put_attachment(SHORT_ID, data).sha256
+        self.assertEqual(self.success("read", "notes", cwd=self.f.project / ".kent"), text.encode())
+        for selector in (NATIVE_UUID, "OSM", "Fixture"):
+            self.assertEqual(json.loads(self.success("read", "--project", selector, "notes", "--json", cwd=Path("/"))),
+                             {"revision": revision.token, "content": text})
+        self.assertEqual(self.success("read", "--task", TASK_ID, "notes"), text.encode())
+        self.assertEqual(self.success("attachment", "--project", NATIVE_UUID, "--task", SHORT_ID, digest), data)
+        command = ("attachment", "--project", HISTORICAL_ID, "--task", TASK_ID, digest)
+        if historical:
+            self.assertEqual(self.success(*command, cwd=Path("/")), data)
+        else:
+            self.refused(b"storage binding", *command)
+        self.assertNotIn(["project", "list"], self.calls())
+        self.refused(b"project not resolved", "write", "--project", HISTORICAL_ID, "new", body=b"Blocked")
+        self.assertEqual(self.calls(), [["project", "list"]])
+        self.assertFalse((store.path / "knowledge/new").exists())
+        obj = store.path / "tasks" / SHORT_ID / "artifacts/attachments/objects" / digest
+        obj.write_bytes(b"other bytes")
+        self.refused(b"digest mismatch", "attachment", "--task", SHORT_ID, digest)
+
+    def test_modern_inline_bare(self):
+        self.modern_round_trip(external=False, historical=False)
+
+    def test_modern_inline_historical(self):
+        self.modern_round_trip(external=False, historical=True)
+
+    def test_modern_external_bare(self):
+        self.modern_round_trip(external=True, historical=False)
+
+    def test_modern_external_historical(self):
+        self.modern_round_trip(external=True, historical=True)
+
+    def test_version_dispatch_is_closed_and_runs_before_project_metadata(self):
+        store = self.prepare()
+        store.publish("knowledge/notes", None, "Legacy")
+        digest = store.put_attachment(SHORT_ID, b"Legacy bytes").sha256
+        commands = (("read", "--project", "Fixture", "notes"),
+                    ("attachment", "--project", "Fixture", "--task", SHORT_ID, digest))
+        for minor in (10, 11, 12, 13, 14):
+            self.native_cli(version=f"2.{minor}.0\n".encode())
+            for args, expected in zip(commands, (b"Legacy", b"Legacy bytes")):
+                with self.subTest(minor=minor, command=args[0]):
+                    self.assertEqual(self.success(*args), expected)
+                    calls = self.calls()
+                    self.assertEqual(calls[:2], [["--version"], ["project", "list"]])
+                    self.assertNotIn(["project", "list", "--json"], calls)
+        for version in (b"2.16.0\n", b"2.9.0\n", b"2.15.1\n", b"2.15.0-rc.1\n", b"2.15.0\r\n",
+                        b" 2.15.0\n", b"2.15.0", b"2.15.0\n2.14.0\n", b"2.15.\xff\n", b"",
+                        b"2.15.0\n" + b"x" * 1024):
+            self.native_cli(version=version)
+            for args in commands:
+                with self.subTest(version=version[:24], command=args[0]):
+                    self.refused(b"unsupported Kent CLI version", *args)
+                    self.assertEqual(self.calls(), [["--version"]])
+        for args in commands:
+            self.native_cli(version=b"2.15.0\n", version_exit=23)
+            self.refused(b"qualified local storage or native readback is unavailable", *args)
+            self.assertEqual(self.calls(), [["--version"]])
+            self.native_cli(version=b"2.15.0\n", version_timeout=True)
+            self.refused(b"internal command timed out", *args)
+            self.assertEqual(self.calls(), [["--version"]])
+        self.native_cli(version=b"unknown\n")
+        self.success("write", "other", body=b"Existing write")
+        self.assertNotIn(["--version"], self.calls())
+
+    def test_modern_project_selector_collisions(self):
+        store = self.prepare_modern(historical=True)
+        store.publish("knowledge/notes", None, "Private fixture")
+        a, b = self.projects
+        for selector, rows, error in (
+            (NATIVE_UUID, [dict(b, display_name=NATIVE_UUID)], b"unknown native project UUID"),
+            (HISTORICAL_ID, [dict(b, display_name=HISTORICAL_ID)], b"unknown native project UUID"),
+            ("OSM", [a, dict(b, display_name="OSM")], b"use its full UUID"),
+            ("Fixture", [a, dict(b, display_name="Fixture")], b"use its full UUID"),
+            (NATIVE_UUID.upper(), [dict(b, display_name=NATIVE_UUID.upper())], b"canonical Project UUID"),
+            (NATIVE_UUID[:13], [dict(b, display_name=NATIVE_UUID[:13])], b"canonical Project UUID"),
+        ):
+            self.inventory = json.dumps(rows).encode()
+            self.native_cli(version=b"2.15.0\n")
+            for command, extra in (("read", ("notes",)), ("attachment", ("--task", SHORT_ID, "a" * 64))):
+                with self.subTest(selector=selector, command=command):
+                    self.refused(error, command, "--project", selector, *extra)
+                    expected = [["--version"]]
+                    if b"canonical Project UUID" != error:
+                        expected.append(["project", "list", "--json"])
+                    self.assertEqual(self.calls(), expected)
+        for selector, rows in (
+            (NATIVE_UUID, [a, dict(b, display_name=NATIVE_UUID)]),
+            (HISTORICAL_ID, [a, dict(b, display_name=HISTORICAL_ID)]),
+            ("OSM", [dict(a, display_name="OSM"), b]),
+            ("DEADBEEF", [dict(a, project_key="DEADBEEF"), b]),
+        ):
+            self.inventory = json.dumps(rows).encode()
+            previous_lookup = self.primary_lookup
+            if selector == "DEADBEEF":
+                self.primary_lookup = json.dumps({"project_id": NATIVE_UUID, "project_key": selector}).encode()
+            self.native_cli(version=b"2.15.0\n")
+            self.assertEqual(self.success("read", "--project", selector, "notes"), b"Private fixture")
+            self.primary_lookup = previous_lookup
+
+    def test_modern_metadata_refusal_never_retries_with_tsv(self):
+        self.prepare_modern()
+        for invalid in (b"{", b'{"x":1,"x":2}', b"[] " + b" " * (1024 * 1024),
+                        json.dumps(self.projects * 129).encode(),
+                        json.dumps([dict(self.projects[0], project_key="invalid")]).encode()):
+            self.inventory = invalid
+            self.native_cli(version=b"2.15.0\n")
+            for command, extra in (("read", ("notes",)), ("attachment", ("--task", SHORT_ID, "a" * 64))):
+                with self.subTest(metadata=invalid[:32], command=command):
+                    result = self.call(command, "--project", "Fixture", *extra)
+                    self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+                    self.assertEqual(self.calls(), [["--version"], ["project", "list", "--json"]])
+
+    def test_modern_workspace_catalog_and_confirmation(self):
+        store = self.prepare_modern()
+        store.publish("knowledge/notes", None, "From second page")
+        first = [
+            {"workspace_id": f"workspace-{i}", "display_name": f"Workspace {i}",
+             "root_path": str(self.f.project / f"checkout-{i}"), "is_default": False}
+            for i in range(100)
+        ]
+        second = self.page(100, [self.primary_row])
+        self.workspace_pages = {0: self.page(0, first, next_offset=100), 100: second}
+        self.native_cli(version=b"2.15.0\n")
+        self.assertEqual(self.success("read", "notes"), b"From second page")
+        self.assertIn(["project", "workspaces", "--project", NATIVE_UUID, "--offset", "100", "--limit", "100", "--json"],
+                      self.calls())
+        for first_page, second_page in (
+            (self.page(0, first, next_offset=2), second),
+            (self.page(0, first, next_offset=100), self.page(100, [])),
+            (self.page(0, first, next_offset=100), self.page(100, [self.primary_row, first[0]])),
+            (self.page(0, first, next_offset=100), self.page(100, [self.primary_row, dict(
+                self.primary_row, workspace_id="workspace-foreign", root_path=str(self.f.kit),
+            )])),
+            (self.page(0, [dict(self.primary_row, is_default=1)]), second),
+        ):
+            self.workspace_pages = {0: first_page, 100: second_page}
+            self.native_cli(version=b"2.15.0\n")
+            self.refused(b"native workspace", "read", "notes")
+        self.workspace_pages = {0: self.page(0, [self.primary_row])}
+        self.primary_lookup = json.dumps({"project_id": NATIVE_UUID, "project_key": "EXT"}).encode()
+        self.native_cli(version=b"2.15.0\n")
+        self.refused(b"primary Project identity changed", "read", "notes")
+
+    def test_modern_task_records_and_storage_recheck(self):
+        store = self.prepare_modern(external=True, historical=True)
+        f = self.f
+        digest = store.put_attachment(SHORT_ID, b"Historical").sha256
+        args = ("attachment", "--task", SHORT_ID, digest)
+        self.refused(b"workspace differs", "attachment", "--task", "task-foreign", digest)
+        for section, field, drift in (
+            ("summary", "source_workspace_id", "workspace-foreign"),
+            ("project", "project_key", "EXT"),
+            ("source_workspace", "workspace_id", "workspace-foreign"),
+            ("source_workspace", "is_primary", 1),
+            ("project", "default_workspace_id", "workspace-foreign"),
+        ):
+            before = f.native_task[section][field]
+            f.native_task[section][field] = drift
+            self.native_cli(version=b"2.15.0\n")
+            self.refused(b"workspace differs", *args)
+            f.native_task[section][field] = before
+        alternate = f.installation_binding_path.with_name(f"{NATIVE_UUID}.json")
+        alternate.symlink_to(f.installation_binding_path)
+        self.native_cli(version=b"2.15.0\n")
+        self.refused(b"unsafe ordinary R2", *args)
+        alternate.unlink()
+        f.installation_binding_path.chmod(0o644)
+        self.refused(b"unsafe ordinary R2", *args)
+        f.installation_binding_path.chmod(0o600)
+        self.mutate_on_task = str(alternate)
+        self.native_cli(version=b"2.15.0\n")
+        self.refused(b"ambiguous storage binding", *args)
+        alternate.unlink()
+        self.mutate_on_task = str(self.enrollment)
+        self.native_cli(version=b"2.15.0\n")
+        self.refused(b"enrollment schema differs", *args)
+
+    def test_modern_distinguishes_fixed_legacy_and_missing_adoption(self):
+        self.prepare_modern(legacy=True, adopted=False)
+        args = ("read", "--task", SHORT_ID, "notes")
+        self.refused(b"fixed legacy", *args)
+        self.f.receipt["project_memory"]["legacy_task_ids"] = []
+        self.f.pin_adapter_receipt()
+        self.f.write_adapter_binding()
+        self.refused(b"no adopted R2 binding", *args)
+        self.f.store.initialize_task(SHORT_ID, "task-native-uid", [
+            {"namespace": "kent", "project_id": HISTORICAL_ID, "task_id": TASK_ID},
+        ])
+        self.refused(b"identity differs", *args)
 
     def test_plan_and_operational_state_remain_owned_by_the_workflow(self):
         store = self.prepare()

@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import types
+from uuid import UUID
 
 
 KIT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,15 @@ sys.path.insert(0, str(KIT))
 from workflowkit import operations
 
 TASK_RECORDS = {"plan", "task.json", "intake.json", "accepted", "accepted-head.json", "artifacts"}
+NATIVE_OUTPUT_LIMIT = 1024 * 1024
+MAX_NATIVE_ROWS = 256
+WORKSPACE_PAGE_SIZE = 100
+LEGACY_READ_VERSIONS = {b"2.10.0\n", b"2.11.0\n", b"2.12.0\n", b"2.13.0\n", b"2.14.0\n"}
+PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9]{1,7}")
+HYPHENATED_UUID_PREFIX = re.compile(
+    r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){0,2}[0-9a-f]{0,4}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{0,12}",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def install_alias():
@@ -67,14 +78,32 @@ def native_context():
     )
 
 
-def bound_read(context, arguments, workspace):
+def bound_read(context, arguments, workspace, *, timeout=30.0, output_limit=NATIVE_OUTPUT_LIMIT):
     command = [context["kent"], *arguments]
     code, raw, _ = operations._run(
         command, cwd=workspace, extra_env=context["environment"],
-        output_limit=1024 * 1024, stdin=subprocess.DEVNULL,
+        timeout=timeout, output_limit=output_limit, stdin=subprocess.DEVNULL,
     )
     if code:
         raise subprocess.CalledProcessError(code, command)
+    return raw
+
+
+def modern_read_dialect(context):
+    version = bound_read(context, ["--version"], KIT, timeout=5.0, output_limit=64)
+    if version == b"2.15.0\n":
+        return True
+    if version in LEGACY_READ_VERSIONS:
+        return False
+    raise ValueError("unsupported Kent CLI version for historical reads")
+
+
+def modern_native_read(context, arguments, workspace):
+    # The runner truncates its capture. A sentinel byte lets us reject an
+    # oversized reply even when its first MiB already forms valid JSON.
+    raw = bound_read(context, arguments, workspace, output_limit=NATIVE_OUTPUT_LIMIT + 1)
+    if len(raw) > NATIVE_OUTPUT_LIMIT:
+        raise ValueError("native metadata exceeds the read limit")
     return raw
 
 
@@ -102,11 +131,7 @@ def private_entry(root, *parts):
 def select_project(adapter, selector, here):
     try:
         if selector is None:
-            workspace = Path(subprocess.check_output(
-                ["git", "rev-parse", "--show-toplevel"], cwd=here,
-                text=True, stderr=subprocess.DEVNULL, timeout=15,
-            ).strip()).resolve(strict=True)
-            return adapter.native_project_id(workspace)
+            return adapter.native_project_id(physical_git_root(here))
         rows = adapter.native_read(["project", "list"], here).decode().splitlines()
         if len(rows) > 256:
             raise ValueError("native project inventory incomplete")
@@ -118,6 +143,88 @@ def select_project(adapter, selector, here):
         return adapter.bootstrap_key(matches[0][0])
     except subprocess.CalledProcessError as error:
         raise ValueError("project not resolved; use --project with its registered name or ID") from error
+
+
+def physical_git_root(here):
+    root = subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"], cwd=here,
+        text=True, stderr=subprocess.DEVNULL, timeout=15,
+    ).strip()
+    return Path(root).resolve(strict=True)
+
+
+def project_uuid(value):
+    try:
+        parsed = UUID(value) if isinstance(value, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None or str(parsed) != value or parsed.version != 4:
+        raise ValueError("canonical Project UUID required")
+    return value
+
+
+def project_key(value):
+    if not isinstance(value, str) or not PROJECT_KEY.fullmatch(value):
+        raise ValueError("invalid native Project key")
+    return value
+
+
+def reserved_project_selector(selector):
+    candidate = selector.strip()
+    historical = candidate.lower().startswith("project-")
+    token = candidate[8:] if historical else candidate
+    try:
+        UUID(token)
+    except ValueError:
+        minimum = 8 if historical else 9
+        if not (HYPHENATED_UUID_PREFIX.fullmatch(token)
+                or re.fullmatch(rf"[0-9a-f]{{{minimum},32}}", token, re.IGNORECASE | re.ASCII)):
+            return None
+    native = project_uuid(token)
+    if selector != (f"project-{native}" if historical else native):
+        raise ValueError("canonical Project UUID required")
+    return native, historical
+
+
+def modern_path_identity(adapter, root, native=None):
+    arguments = ["project", str(root)]
+    if native is not None:
+        arguments += ["--project", native]
+    row = adapter.native_json([*arguments, "--json"], root)
+    if row.keys() != {"project_id", "project_key"}:
+        raise ValueError("invalid native Project path identity")
+    return project_uuid(row["project_id"]), project_key(row["project_key"])
+
+
+def select_modern_project(adapter, selector, here):
+    if selector is None:
+        native, key = modern_path_identity(adapter, physical_git_root(here))
+        return native, key, False
+
+    reserved = reserved_project_selector(selector)
+    rows = adapter.bootstrap_json(adapter.native_read(["project", "list", "--json"], here))
+    if not isinstance(rows, list) or len(rows) > MAX_NATIVE_ROWS:
+        raise ValueError("native project inventory incomplete")
+    projects, keys, matches = {}, set(), []
+    for row in rows:
+        if (not isinstance(row, dict) or row.keys() != {"project_id", "project_key", "display_name", "root_path"}
+                or not isinstance(row["display_name"], str) or not isinstance(row["root_path"], str)):
+            raise ValueError("invalid native project row")
+        native, key = project_uuid(row["project_id"]), project_key(row["project_key"])
+        if native in projects or key in keys:
+            raise ValueError("ambiguous native project inventory")
+        projects[native] = key
+        keys.add(key)
+        if selector in (key, row["display_name"]):
+            matches.append((native, key))
+    if reserved is not None:
+        native, historical = reserved
+        if native not in projects:
+            raise ValueError("unknown native project UUID")
+        return native, projects[native], historical
+    if len(matches) != 1:
+        raise ValueError("project not uniquely registered; use its full UUID")
+    return *matches[0], False
 
 
 def primary_workspace(adapter, project, here):
@@ -143,7 +250,59 @@ def primary_workspace(adapter, project, here):
     raise ValueError("native primary workspace not resolved")
 
 
-def task_summary(adapter, selector, project, primary, workspace_id):
+def modern_primary_workspace(adapter, native, key, here):
+    defaults, seen_ids, seen_roots = [], set(), set()
+    offset = 0
+    fields = {"project_id", "offset", "workspaces"}
+    while True:
+        page = adapter.native_json([
+            "project", "workspaces", "--project", native,
+            "--offset", str(offset), "--limit", str(WORKSPACE_PAGE_SIZE), "--json",
+        ], here)
+        rows = page.get("workspaces")
+        if (not fields <= page.keys() <= fields | {"next_offset"} or page["project_id"] != native
+                or type(page["offset"]) is not int or page["offset"] != offset
+                or not isinstance(rows, list) or len(rows) > WORKSPACE_PAGE_SIZE
+                or offset + len(rows) > MAX_NATIVE_ROWS or (offset and not rows)):
+            raise ValueError("invalid native workspace page")
+        for row in rows:
+            if (not isinstance(row, dict) or row.keys() != {"workspace_id", "display_name", "root_path", "is_default"}
+                    or not isinstance(row["display_name"], str) or type(row["is_default"]) is not bool):
+                raise ValueError("invalid native workspace row")
+            workspace_id = adapter.bootstrap_key(row["workspace_id"])
+            root = adapter.absolute_binding(row["root_path"])
+            if root.resolve() != root or workspace_id in seen_ids or root in seen_roots:
+                raise ValueError("duplicate or noncanonical native workspace")
+            seen_ids.add(workspace_id)
+            seen_roots.add(root)
+            if row["is_default"]:
+                defaults.append((root, workspace_id))
+        if "next_offset" not in page:
+            break
+        continuation = page["next_offset"]
+        if (type(continuation) is not int or continuation != offset + WORKSPACE_PAGE_SIZE
+                or continuation >= MAX_NATIVE_ROWS or len(rows) != WORKSPACE_PAGE_SIZE):
+            raise ValueError("invalid native workspace continuation")
+        offset = continuation
+    if len(defaults) != 1:
+        raise ValueError("native workspace catalog must have one default")
+    root, workspace_id = defaults[0]
+    primary = adapter.git_root(str(root))
+    if modern_path_identity(adapter, primary, native) != (native, key):
+        raise ValueError("primary Project identity changed")
+    return primary, workspace_id
+
+
+def storage_project(home, native, historical):
+    prefixed = f"project-{native}"
+    slots = [candidate for candidate in (native, prefixed)
+             if private_entry(home / ".kent", "project-memory-bindings", f"{candidate}.json")]
+    if len(slots) != 1 or (historical and slots[0] != prefixed):
+        raise ValueError("missing or ambiguous storage binding for native Project")
+    return slots[0]
+
+
+def task_summary(adapter, selector, project, primary, workspace_id, *, key=None):
     try:
         task = adapter.native_json(
             ["task", "show", adapter.bootstrap_key(selector), "--project", project, "--json"], primary,
@@ -156,7 +315,9 @@ def task_summary(adapter, selector, project, primary, workspace_id):
     if (not isinstance(summary, dict) or summary.get("project_id") != project
             or not isinstance(source, dict) or source.get("is_primary") is not True
             or source.get("root_path") != str(primary) or source.get("workspace_id") != workspace_id
-            or not isinstance(owner, dict) or owner.get("default_workspace_id") != workspace_id):
+            or not isinstance(owner, dict) or owner.get("default_workspace_id") != workspace_id
+            or (key is not None and (
+                summary.get("source_workspace_id") != workspace_id or owner.get("project_key") != key))):
         raise ValueError("native Task project or primary workspace differs")
     task_id = adapter.bootstrap_key(summary.get("id"))
     short_id = adapter.bootstrap_key(summary.get("short_id"))
@@ -169,11 +330,19 @@ def run(args):
     home = Path.home()
     here = Path.cwd()
     context = native_context()
+    modern = args.command != "write" and modern_read_dialect(context)
     source = KIT / ".kent/scripts/workflow-project-memory"
     inline = facade(source, source.read_bytes())
-    inline.native_read = lambda arguments, workspace: bound_read(context, arguments, workspace)
-    project = select_project(inline, args.project, here)
-    primary, workspace_id = primary_workspace(inline, project, here)
+    native_read = modern_native_read if modern else bound_read
+    inline.native_read = lambda arguments, workspace: native_read(context, arguments, workspace)
+    key = None
+    if modern:
+        native, key, historical = select_modern_project(inline, args.project, here)
+        primary, workspace_id = modern_primary_workspace(inline, native, key, here)
+        project = storage_project(home, native, historical)
+    else:
+        native = project = select_project(inline, args.project, here)
+        primary, workspace_id = primary_workspace(inline, project, here)
     adapter = inline
     ordinary = home / ".kent/ordinary-r2"
 
@@ -204,7 +373,7 @@ def run(args):
 
     task_key = None
     if args.task is not None:
-        task_id, task_key = task_summary(adapter, args.task, project, primary, workspace_id)
+        task_id, task_key = task_summary(adapter, args.task, native, primary, workspace_id, key=key)
         if task_id in binding["receipt"]["project_memory"]["legacy_task_ids"]:
             raise ValueError("Task uses fixed legacy storage; kent-memory is R2 only")
         try:
@@ -214,9 +383,14 @@ def run(args):
         if task["external_refs"] != [{"namespace": "kent", "project_id": project, "task_id": task_id}]:
             raise ValueError("adopted R2 Task identity differs from native Task")
 
-    if external_selected() != external:
+    if not modern and external_selected() != external:
         raise ValueError("project profile selection changed; try again after verification")
     operations.validate_native_local_context(context)
+    if modern:
+        if storage_project(home, native, historical) != project:
+            raise ValueError("project storage binding changed; try again after verification")
+        if external_selected() != external:
+            raise ValueError("project profile selection changed; try again after verification")
     adapter.confirm_source_binding(binding)
 
     if args.command == "attachment":
