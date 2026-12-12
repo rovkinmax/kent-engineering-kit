@@ -28,7 +28,9 @@ from workflowkit.delivery import (
     cleanup_prompt,
     implement_prompt,
     janitor_recovery_prompt,
+    owner_replan_prompt,
     plan_prompt,
+    plan_revalidation_prompt,
     published_cleanup_prompt,
 )
 from workflowkit.kent import (
@@ -7400,6 +7402,25 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 native_graph_projection({"edges": [{"prompt_template": text}]})["edges"][0]["prompt_template"],
                 text,
             )
+
+    def test_replan_variants_render_only_the_explicit_finding_and_route_slots(self) -> None:
+        profile = self.load_profile()
+        guidance = "Project guidance: Detected plan-contract change: {{.Params.plan_route}} {{.Params.plan_route_context}}\n"
+        with mock.patch("workflowkit.delivery.context_instruction", return_value=guidance):
+            owner = owner_replan_prompt(profile)
+            review = plan_revalidation_prompt(profile, from_review=True)
+            drift = plan_revalidation_prompt(profile, from_review=False)
+        self.assertIn(guidance, owner)
+        self.assertIn(guidance, review)
+        self.assertIn(guidance, drift)
+        self.assertIn("Intended route after acceptance: continue\nRoute context: not-applicable\n", owner)
+        self.assertIn("Agent-reported substantive replanning finding (not a drift attestation): ", owner)
+        self.assertIn("This entry precedes source repair.", owner)
+        for prompt in (review, drift):
+            self.assertIn("Intended route after acceptance: {{.Params.plan_route}}\n", prompt)
+            self.assertIn("Route context: {{.Params.plan_route_context}}\n", prompt)
+        self.assertIn("Independent Plan Review findings: {{.Params.plan_review_report}}", review)
+        self.assertIn("Detected plan-contract change: {{.Params.plan_change_report}}", drift)
 
     def test_delivery_graph_matches_pre_change_bytes(self) -> None:
         golden = json.loads(GRAPH_EQUIVALENCE.read_bytes())["specimens"]
