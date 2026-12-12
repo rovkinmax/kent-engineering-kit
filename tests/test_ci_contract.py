@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import json
@@ -1254,21 +1255,31 @@ jobs:
             self.assertEqual(git("status", "--porcelain"), "")
 
     def test_ruby_normalizer_rejects_aliases_duplicates_and_matrices(self) -> None:
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build: &job\n    name: Build\n  copy: *job\n",
-                ".github/workflows/ci.yml",
-            )
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build:\n    name: Build\n    name: Duplicate\n",
-                ".github/workflows/ci.yml",
-            )
-        with self.assertRaises(CiContractError):
-            normalize_github_workflow(
-                b"name: PR\njobs:\n  build:\n    strategy:\n      matrix: {os: [linux, macos]}\n",
-                ".github/workflows/ci.yml",
-            )
+        valid = b"""name: PR
+on: pull_request
+permissions: {contents: read}
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        alias = valid.replace(
+            b"  build:\n",
+            b"  build: &job\n",
+        ) + b"  copy: *job\n"
+        duplicate = valid.replace(
+            b"    runs-on: ubuntu-latest\n",
+            b"    runs-on: ubuntu-latest\n    runs-on: macos-latest\n",
+        )
+        matrix = valid.replace(
+            b"    name: Build\n",
+            b"    name: Build\n    strategy:\n      matrix: {os: [linux, macos]}\n",
+        )
+        for raw in (alias, duplicate, matrix):
+            with self.subTest(raw=raw), self.assertRaises(CiContractError):
+                normalize_github_workflow(raw, ".github/workflows/ci.yml")
 
     def test_workflow_is_credential_free_and_source_only(self) -> None:
         source = normalize_github_workflow(
@@ -1358,6 +1369,304 @@ jobs:
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stderr)
+
+
+class RubyNormalizerAssetTest(unittest.TestCase):
+    ASSET_NAME = "ci_contract_ruby.rb"
+    ASSET_SIZE = 10547
+    ASSET_SHA256 = "d04d0423c0a7cd38d6d63ef62383814841c9c78d97e9999ad0e222dde36c9e7d"
+
+    def test_asset_matches_the_reviewed_program(self) -> None:
+        asset = ROOT / "workflowkit" / self.ASSET_NAME
+        raw = asset.read_bytes()
+        self.assertEqual(len(raw), self.ASSET_SIZE)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.ASSET_SHA256)
+
+    def test_normalizer_passes_exact_asset_bytes_to_ruby_e_source(self) -> None:
+        asset = ROOT / "workflowkit" / self.ASSET_NAME
+        raw = asset.read_bytes()
+        result = mock.Mock(returncode=0, stdout=b"{}")
+        with mock.patch.object(
+            ci_contract,
+            "run_bounded_command",
+            return_value=result,
+        ) as bounded:
+            normalized = normalize_github_workflow(
+                b"name: PR\n",
+                ".github/workflows/ci.yml",
+                timeout=3.5,
+            )
+        self.assertEqual(normalized, {})
+        arguments = bounded.call_args.args[0]
+        self.assertEqual(arguments[:4], ["ruby", "-rjson", "-ryaml", "-e"])
+        self.assertEqual(arguments[4].encode("utf-8"), raw)
+        self.assertEqual(arguments[5:], ["yaml", ".github/workflows/ci.yml", "null"])
+        self.assertEqual(bounded.call_args.kwargs["stdin"], b"name: PR\n")
+        self.assertEqual(bounded.call_args.kwargs["timeout"], 3.5)
+        self.assertEqual(
+            bounded.call_args.kwargs["output_limit"],
+            ci_contract.MAX_RUBY_OUTPUT_BYTES,
+        )
+
+    def test_loader_rejects_missing_symlink_nonregular_and_changed_assets_before_ruby(
+        self,
+    ) -> None:
+        for defect in ("missing", "symlink", "directory", "mode", "changed"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                package = Path(temporary) / "workflowkit"
+                package.mkdir()
+                module = package / "ci_contract.py"
+                module.write_text("# isolated module path\n")
+                asset = package / self.ASSET_NAME
+                if defect == "symlink":
+                    target = Path(temporary) / "outside.rb"
+                    target.write_bytes(b"puts 'not accepted through a symlink'\n")
+                    asset.symlink_to(target)
+                elif defect == "directory":
+                    asset.mkdir()
+                elif defect == "mode":
+                    asset.write_bytes(b"placeholder\n")
+                    asset.chmod(0o664)
+                elif defect == "changed":
+                    asset.write_bytes(b"puts 'substituted'\n")
+
+                with (
+                    mock.patch.object(ci_contract, "__file__", str(module)),
+                    mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+                    self.assertRaises(CiContractError),
+                ):
+                    normalize_github_workflow(
+                        b"name: PR\n",
+                        ".github/workflows/ci.yml",
+                    )
+                bounded.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_loader_opens_replaced_fifo_nonblocking(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "workflowkit"
+            package.mkdir()
+            module = package / "ci_contract.py"
+            module.write_text("# canonical module\n")
+            asset = package / self.ASSET_NAME
+            asset.write_bytes(b"placeholder\n")
+            original_lstat = Path.lstat
+
+            def replace_with_fifo(path: Path):
+                metadata = original_lstat(path)
+                if path == asset:
+                    asset.unlink()
+                    os.mkfifo(asset)
+                return metadata
+
+            original_open = os.open
+
+            def require_nonblocking_open(path, flags, *args, **kwargs):
+                self.assertTrue(flags & getattr(os, "O_NONBLOCK", 0))
+                return original_open(path, flags, *args, **kwargs)
+
+            with (
+                mock.patch.object(ci_contract, "__file__", str(module)),
+                mock.patch.object(Path, "lstat", replace_with_fifo),
+                mock.patch.object(os, "open", side_effect=require_nonblocking_open),
+                mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+                self.assertRaises(CiContractError),
+            ):
+                normalize_github_workflow(
+                    b"name: PR\n",
+                    ".github/workflows/ci.yml",
+                )
+            bounded.assert_not_called()
+
+    def test_normalizer_preserves_subprocess_failure_and_output_classification(self) -> None:
+        cases = (
+            (mock.Mock(returncode=1, stdout=b""), "invalid_workflow_source"),
+            (mock.Mock(returncode=0, stdout=b"\xff"), "normalizer output is invalid"),
+            (mock.Mock(returncode=0, stdout=b"{"), "normalizer output is invalid"),
+            (mock.Mock(returncode=0, stdout=b"[]"), "not an object"),
+        )
+        for result, expected_error in cases:
+            with (
+                self.subTest(stdout=result.stdout, returncode=result.returncode),
+                mock.patch.object(
+                    ci_contract,
+                    "run_bounded_command",
+                    return_value=result,
+                ),
+                self.assertRaisesRegex(CiContractError, expected_error),
+            ):
+                normalize_github_workflow(
+                    b"name: PR\n",
+                    ".github/workflows/ci.yml",
+                )
+
+    def test_normalizer_timeout_and_output_overflow_remain_bounded(self) -> None:
+        run_bounded_command = ci_contract.run_bounded_command
+
+        def run_child(arguments, *, stdin, timeout, output_limit):
+            del arguments
+            return run_bounded_command(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                stdin=stdin,
+                timeout=timeout,
+                output_limit=output_limit,
+            )
+
+        with (
+            mock.patch.object(
+                ci_contract,
+                "run_bounded_command",
+                side_effect=run_child,
+            ),
+            self.assertRaises(ci_contract.BoundedCommandError),
+        ):
+            normalize_github_workflow(
+                b"name: PR\n",
+                ".github/workflows/ci.yml",
+                timeout=0.05,
+            )
+
+        def overflow_child(arguments, *, stdin, timeout, output_limit):
+            del arguments
+            return run_bounded_command(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os; "
+                        f"os.write(1, b'x' * {ci_contract.MAX_RUBY_OUTPUT_BYTES + 1})"
+                    ),
+                ],
+                stdin=stdin,
+                timeout=timeout,
+                output_limit=output_limit,
+            )
+
+        with (
+            mock.patch.object(
+                ci_contract,
+                "run_bounded_command",
+                side_effect=overflow_child,
+            ),
+            self.assertRaises(ci_contract.BoundedCommandError),
+        ):
+            normalize_github_workflow(
+                b"name: PR\n",
+                ".github/workflows/ci.yml",
+            )
+
+    def test_normalizer_enforces_the_configured_workflow_input_limit(self) -> None:
+        oversized = b"x" * (ci_contract.MAX_WORKFLOW_BYTES + 1)
+        with (
+            mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+            self.assertRaisesRegex(CiContractError, "exceeds its byte limit"),
+        ):
+            normalize_github_workflow(
+                oversized,
+                ".github/workflows/ci.yml",
+            )
+        bounded.assert_not_called()
+
+        at_limit = b"x" * ci_contract.MAX_WORKFLOW_BYTES
+        with mock.patch.object(
+            ci_contract,
+            "run_bounded_command",
+            return_value=mock.Mock(returncode=0, stdout=b"{}"),
+        ) as bounded:
+            self.assertEqual(
+                normalize_github_workflow(
+                    at_limit,
+                    ".github/workflows/ci.yml",
+                ),
+                {},
+            )
+        self.assertEqual(len(bounded.call_args.kwargs["stdin"]), ci_contract.MAX_WORKFLOW_BYTES)
+
+    def test_direct_dynamic_prepare_does_not_load_the_ruby_asset(self) -> None:
+        pr_url = "https://github.com/owner/repository/pull/17"
+        payload = {
+            "workspace_path": str(ROOT),
+            "task_short_id": "TASK-17",
+            "pr_url": pr_url,
+            "branch_name": "feature/TASK-17",
+            "pr_base_branch": "main",
+            "merge_strategy": "squash",
+            "pr_feedback_cursor": "uninitialized",
+        }
+        merged_pr = {
+            "url": pr_url,
+            "state": "MERGED",
+            "headRefName": payload["branch_name"],
+            "baseRefName": "main",
+            "headRefOid": "a" * 40,
+            "baseRefOid": "b" * 40,
+            "mergedAt": "2026-09-06T12:00:00Z",
+            "mergeCommit": {"oid": "c" * 40},
+        }
+        with (
+            mock.patch.object(
+                ci_contract,
+                "read_pull_request",
+                return_value=merged_pr,
+            ),
+            mock.patch.object(
+                ci_contract,
+                "_ruby_normalizer",
+                side_effect=AssertionError("unexpected workflow normalization"),
+            ),
+        ):
+            result = prepare_ci_payload(payload, gh_bin="/bin/true")
+        self.assertEqual(result["transition"], "ci_prepare_pr_merged")
+
+    def test_import_does_not_open_the_ruby_asset(self) -> None:
+        source = """
+import os
+import sys
+from pathlib import Path
+
+root = sys.argv[1]
+asset_name = "ci_contract_ruby.rb"
+original_open = os.open
+
+def guarded_open(path, *args, **kwargs):
+    if isinstance(path, (str, bytes, os.PathLike)):
+        if Path(path).name == asset_name:
+            raise AssertionError("module import opened Ruby asset")
+    return original_open(path, *args, **kwargs)
+
+os.open = guarded_open
+sys.path.insert(0, root)
+import workflowkit.ci_contract
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", source, str(ROOT)],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_loader_rejects_a_noncanonical_module_path_before_ruby(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "workflowkit"
+            package.mkdir()
+            module = package / "ci_contract.py"
+            module.write_text("# canonical module\n")
+            asset = package / self.ASSET_NAME
+            asset.write_bytes(b"placeholder\n")
+            alias = package / "ci_contract_alias.py"
+            alias.symlink_to(module)
+            with (
+                mock.patch.object(ci_contract, "__file__", str(alias)),
+                mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+                self.assertRaises(CiContractError),
+            ):
+                normalize_github_workflow(
+                    b"name: PR\n",
+                    ".github/workflows/ci.yml",
+                )
+            bounded.assert_not_called()
 
 
 if __name__ == "__main__":

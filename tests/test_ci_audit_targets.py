@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1047,8 +1048,10 @@ class AdmittedNativeArchiveVerticalTest(unittest.TestCase):
               "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
               "statusCheckRollup": [{"name": "unit"}]}
         gh = fixture.bin / "gh"
+        provider_contact = fixture.base / "fake-gh-contact"
         gh.write_text(
             f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            f"from pathlib import Path\nPath({str(provider_contact)!r}).touch()\n"
             f"pr = {pr!r}\n"
             "if args[:2] == ['pr', 'view']: print(json.dumps(pr))\n"
             "elif args[:2] == ['pr', 'checks']: print(json.dumps(["
@@ -1089,10 +1092,60 @@ class AdmittedNativeArchiveVerticalTest(unittest.TestCase):
                    "_kent": context}
         prepared = run_helper(fixture.project / profile.command("prepare_ci"), payload)
         self.assertIn("transition", prepared)
+        asset = fixture.kit / "workflowkit/ci_contract_ruby.rb"
+        asset_bytes = asset.read_bytes()
+        asset_mode = stat.S_IMODE(asset.stat().st_mode)
+        ledger_path = fixture.project / ".kent/runtime/OSM-138/evidence-ledger.jsonl"
+        ledger_before = ledger_path.read_bytes()
+        external_asset = fixture.base / "outside-ci-contract.rb"
+        external_asset.write_bytes(asset_bytes)
+        prepare_context = select_node("ci_prepare")
+        for defect in ("missing", "symlink", "mode", "drift"):
+            with self.subTest(asset_defect=defect):
+                provider_contact.unlink(missing_ok=True)
+                if defect == "missing":
+                    asset.unlink()
+                elif defect == "symlink":
+                    asset.unlink()
+                    asset.symlink_to(external_asset)
+                elif defect == "mode":
+                    asset.chmod(0o664)
+                else:
+                    asset.write_bytes(asset_bytes + b"\n")
+                try:
+                    blocked_prepare = subprocess.run(
+                        [str(fixture.project / profile.command("prepare_ci"))],
+                        cwd=fixture.project,
+                        input=json.dumps({
+                            **payload,
+                            "_kent": prepare_context,
+                        }),
+                        text=True,
+                        capture_output=True,
+                        timeout=180,
+                        env=env,
+                    )
+                    self.assertNotEqual(
+                        blocked_prepare.returncode,
+                        0,
+                        blocked_prepare.stdout + blocked_prepare.stderr,
+                    )
+                    self.assertFalse(provider_contact.exists())
+                    self.assertEqual(ledger_path.read_bytes(), ledger_before)
+                finally:
+                    if asset.is_symlink() or not asset.exists():
+                        asset.unlink(missing_ok=True)
+                        asset.write_bytes(asset_bytes)
+                    elif defect == "drift":
+                        asset.write_bytes(asset_bytes)
+                    asset.chmod(asset_mode)
+                    provider_contact.unlink(missing_ok=True)
+                self.assertFalse(asset.is_symlink())
+                self.assertEqual(asset.read_bytes(), asset_bytes)
+                self.assertEqual(stat.S_IMODE(asset.stat().st_mode), asset_mode)
         context = select_node("ci_watch")
         watched = run_helper(fixture.project / profile.command("wait_ci"), {**prepared, "_kent": context})
         self.assertIn("transition", watched)
-        ledger_path = fixture.project / ".kent/runtime/OSM-138/evidence-ledger.jsonl"
         records = [json.loads(line) for line in ledger_path.read_text().splitlines()]
         archives = [row for row in records if row.get("record_kind") == runtime.SCRIPT_CI_ARCHIVE_RECORD_KIND]
         self.assertTrue(archives)
@@ -1126,6 +1179,7 @@ class AdmittedNativeArchiveVerticalTest(unittest.TestCase):
             fixture.project / profile.command("wait_ci"),
             fixture.kit / "workflowkit/operations.py",
             fixture.kit / "workflowkit/kit_runtime.py",
+            fixture.kit / "workflowkit/ci_contract_ruby.rb",
             fixture.kit / "scripts/prepare-github-ci",
         ):
             original = source.read_bytes()
@@ -2062,6 +2116,60 @@ class ArchiveReaderSnapshotTest(unittest.TestCase):
             "archive_reader_source_mismatch",
         ):
             self._snapshot()
+
+
+    def test_ruby_asset_is_in_current_serving_kit_archive_closure(self) -> None:
+        asset_path = "workflowkit/ci_contract_ruby.rb"
+        self.assertIn(asset_path, ci_contract._ARCHIVE_KIT_MODULE_PATHS)
+        _, snapshots = self._snapshot()
+        self.assertEqual(
+            snapshots[f"kit:{asset_path}"],
+            (ROOT / asset_path).read_bytes(),
+        )
+
+        asset = self.kit / asset_path
+        original = asset.read_bytes()
+        asset.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(
+            ci_contract.CiContractError,
+            "archive_reader_source_mismatch",
+        ):
+            self._snapshot()
+
+    def test_ruby_asset_archive_rejects_missing_symlink_bad_mode_and_drift(self) -> None:
+        asset = self.kit / "workflowkit/ci_contract_ruby.rb"
+        original = asset.read_bytes()
+        external = self.root / "outside.rb"
+        external.write_bytes(original)
+        cases = (
+            ("missing", "archive_reader_missing"),
+            ("symlink", "archive_reader_unsafe"),
+            ("mode", "archive_reader_unsafe"),
+            ("drift", "archive_reader_source_mismatch"),
+        )
+        for defect, error in cases:
+            with self.subTest(defect=defect):
+                try:
+                    if defect == "missing":
+                        asset.unlink()
+                    elif defect == "symlink":
+                        asset.unlink()
+                        asset.symlink_to(external)
+                    elif defect == "mode":
+                        asset.chmod(0o664)
+                    else:
+                        asset.write_bytes(original + b"\n")
+                    with self.assertRaisesRegex(ci_contract.CiContractError, error):
+                        self._snapshot()
+                finally:
+                    if asset.is_symlink() or not asset.exists():
+                        asset.unlink(missing_ok=True)
+                        asset.write_bytes(original)
+                        asset.chmod(0o644)
+                    elif defect == "mode":
+                        asset.chmod(0o644)
+                    elif defect == "drift":
+                        asset.write_bytes(original)
 
 
 class ProjectOwnedArchiveReaderSnapshotTest(unittest.TestCase):
