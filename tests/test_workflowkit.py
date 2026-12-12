@@ -128,15 +128,15 @@ def schema4_with_managed_adapter(contents: str) -> str:
     return (
         contents.replace(
             "required_adapters = []",
-            'required_adapters = ["mobile_resource_lock"]',
+            'required_adapters = ["mobile_evidence_audit"]',
         ).replace(
             "kit_managed_adapters = []",
-            'kit_managed_adapters = ["mobile_resource_lock"]',
+            'kit_managed_adapters = ["mobile_evidence_audit"]',
         )
         + (
             "\n[adapters]\n"
-            'mobile_resource_lock = '
-            '".kent/adapters/mobile/emulator-resource-lock.sh"\n'
+            'mobile_evidence_audit = '
+            '".kent/adapters/mobile/mobile-evidence-audit.sh"\n'
         )
     )
 
@@ -6317,12 +6317,12 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
     def test_profile_requires_declared_adapter_keys(self) -> None:
         with self.assertRaisesRegex(
             SpecError,
-            "required adapter 'mobile_resource_lock'",
+            "required adapter 'mobile_evidence_audit'",
         ):
             self.load_profile(
                 lambda contents: contents.replace(
                     "required_adapters = []",
-                    'required_adapters = ["mobile_resource_lock"]',
+                    'required_adapters = ["mobile_evidence_audit"]',
                 )
             )
 
@@ -6334,12 +6334,12 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         profile_directory.mkdir()
         contents = EXAMPLE_PROFILE.read_text().replace(
             "required_adapters = []",
-            'required_adapters = ["mobile_resource_lock"]',
+            'required_adapters = ["mobile_evidence_audit"]',
         )
         contents += (
             "\n[adapters]\n"
-            'mobile_resource_lock = '
-            '".kent/adapters/mobile/emulator-resource-lock.sh"\n'
+            'mobile_evidence_audit = '
+            '".kent/adapters/mobile/mobile-evidence-audit.sh"\n'
         )
         (profile_directory / "workflow-profile.toml").write_text(contents)
         create_work_kind_procedures(root)
@@ -6348,7 +6348,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             ProjectProfile.load(root)
 
         adapter = (
-            root / ".kent" / "adapters" / "mobile" / "emulator-resource-lock.sh"
+            root / ".kent" / "adapters" / "mobile" / "mobile-evidence-audit.sh"
         )
         adapter.parent.mkdir(parents=True)
         adapter.write_text("#!/usr/bin/env bash\n")
@@ -6362,8 +6362,8 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         adapter.chmod(0o755)
         profile = ProjectProfile.load(root)
         self.assertEqual(
-            profile.adapter("mobile_resource_lock"),
-            ".kent/adapters/mobile/emulator-resource-lock.sh",
+            profile.adapter("mobile_evidence_audit"),
+            ".kent/adapters/mobile/mobile-evidence-audit.sh",
         )
 
     def test_required_adapter_rejects_symlink_path_components(self) -> None:
@@ -6374,12 +6374,12 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         profile_directory.mkdir()
         contents = EXAMPLE_PROFILE.read_text().replace(
             "required_adapters = []",
-            'required_adapters = ["mobile_resource_lock"]',
+            'required_adapters = ["mobile_evidence_audit"]',
         )
         contents += (
             "\n[adapters]\n"
-            'mobile_resource_lock = '
-            '".kent/adapters/mobile/emulator-resource-lock.sh"\n'
+            'mobile_evidence_audit = '
+            '".kent/adapters/mobile/mobile-evidence-audit.sh"\n'
         )
         (profile_directory / "workflow-profile.toml").write_text(contents)
         create_work_kind_procedures(root)
@@ -6388,7 +6388,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         unrelated.write_text("#!/usr/bin/env bash\n")
         unrelated.chmod(0o755)
         adapter = (
-            root / ".kent" / "adapters" / "mobile" / "emulator-resource-lock.sh"
+            root / ".kent" / "adapters" / "mobile" / "mobile-evidence-audit.sh"
         )
         adapter.parent.mkdir(parents=True)
         adapter.symlink_to(unrelated)
@@ -6567,16 +6567,12 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             .replace(
                 "required_adapters = []",
                 'required_adapters = ["jira_api", '
-                '"android_apk_install", "mobile_evidence_audit", '
-                '"mobile_resource_lock", '
-                '"sentry_issues"]',
+                '"mobile_evidence_audit", "sentry_issues"]',
             )
             .replace(
                 "kit_managed_adapters = []",
                 'kit_managed_adapters = ["jira_api", '
-                '"android_apk_install", "mobile_evidence_audit", '
-                '"mobile_resource_lock", '
-                '"sentry_issues"]',
+                '"mobile_evidence_audit", "sentry_issues"]',
             )
             .replace(
                 "[commands]\n",
@@ -6585,28 +6581,14 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             )
         ) + (
             "\n[adapters]\n"
-            'android_apk_install = '
-            '".kent/adapters/mobile/android-apk-install-preserve"\n'
             'jira_api = ".kent/adapters/jira/jira-api.sh"\n'
             'mobile_evidence_audit = '
             '".kent/adapters/mobile/mobile-evidence-audit.sh"\n'
-            'mobile_resource_lock = '
-            '".kent/adapters/mobile/emulator-resource-lock.sh"\n'
             'sentry_issues = ".kent/adapters/sentry/sentry-issues.sh"\n'
         )
         (profile_directory / "workflow-profile.toml").write_text(contents)
         create_work_kind_procedures(root)
         script = REPO_ROOT / "scripts" / "sync-project-adapters"
-        target = (
-            root / ".kent" / "adapters" / "mobile" / "emulator-resource-lock.sh"
-        )
-        install_target = (
-            root
-            / ".kent"
-            / "adapters"
-            / "mobile"
-            / "android-apk-install-preserve"
-        )
         evidence_target = (
             root / ".kent" / "adapters" / "mobile" / "mobile-evidence-audit.sh"
         )
@@ -6626,10 +6608,6 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             check=False,
         )
         self.assertEqual(created.returncode, 0, created.stderr)
-        self.assertTrue(target.is_file())
-        self.assertTrue(target.stat().st_mode & 0o111)
-        self.assertTrue(install_target.is_file())
-        self.assertTrue(install_target.stat().st_mode & 0o111)
         self.assertTrue(evidence_target.is_file())
         self.assertTrue(evidence_target.stat().st_mode & 0o111)
         self.assertTrue(jira_target.is_file())
@@ -6638,15 +6616,6 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         self.assertTrue(sentry_target.stat().st_mode & 0o111)
         self.assertTrue(branch_identity_target.is_file())
         self.assertTrue(branch_identity_target.stat().st_mode & 0o111)
-        self.assertEqual(
-            install_target.read_bytes(),
-            (
-                REPO_ROOT
-                / "templates"
-                / "project"
-                / "android-apk-install-preserve"
-            ).read_bytes(),
-        )
         self.assertEqual(
             jira_target.read_bytes(),
             (
@@ -6684,7 +6653,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             ).read_bytes(),
         )
 
-        target.write_text("#!/usr/bin/env bash\necho foreign\n")
+        evidence_target.write_text("#!/usr/bin/env bash\necho foreign\n")
         refused = subprocess.run(
             [str(script), "--project", str(root)],
             text=True,
@@ -6704,20 +6673,20 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         )
         self.assertEqual(updated.returncode, 0, updated.stderr)
         self.assertEqual(
-            target.read_bytes(),
+            evidence_target.read_bytes(),
             (
                 REPO_ROOT
                 / "templates"
                 / "project"
-                / "emulator-resource-lock.sh"
+                / "mobile-evidence-audit.sh"
             ).read_bytes(),
         )
 
         unrelated = root / "unrelated.sh"
         unrelated.write_text("#!/usr/bin/env bash\necho keep\n")
         unrelated_before = unrelated.read_bytes()
-        target.unlink()
-        target.symlink_to(unrelated)
+        evidence_target.unlink()
+        evidence_target.symlink_to(unrelated)
         refused_symlink = subprocess.run(
             [str(script), "--project", str(root), "--update"],
             text=True,
@@ -6740,7 +6709,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         dispatch = root / profile.command("dispatch")
-        adapter = root / profile.adapter("mobile_resource_lock")
+        adapter = root / profile.adapter("mobile_evidence_audit")
         self.assertTrue(dispatch.is_file())
         self.assertTrue(adapter.is_file())
         self.assertEqual(profile.command_versions["dispatch"], "1.0.0")
@@ -6781,7 +6750,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 REPO_ROOT
                 / "templates"
                 / "project"
-                / "emulator-resource-lock.sh"
+                / "mobile-evidence-audit.sh"
             ).read_bytes(),
         )
 
@@ -6971,7 +6940,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
                 contents += 'zz_project_owned = ".kent/adapters/zz-owned"\n'
                 (root / ".kent/workflow-profile.toml").write_text(contents)
                 create_work_kind_procedures(root)
-                managed = root / ".kent/adapters/mobile/emulator-resource-lock.sh"
+                managed = root / ".kent/adapters/mobile/mobile-evidence-audit.sh"
                 if existing:
                     managed.parent.mkdir(parents=True)
                     managed.write_bytes(b"existing managed adapter\n")
@@ -7023,7 +6992,7 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
         self.assertIn("non-directory component", result.stderr)
         self.assertEqual(dispatch.read_bytes(), dispatch_before)
         self.assertFalse((root / profile.command("wait_pr")).exists())
-        self.assertFalse((root / profile.adapter("mobile_resource_lock")).exists())
+        self.assertFalse((root / profile.adapter("mobile_evidence_audit")).exists())
 
     def test_sync_project_adapters_preserves_project_owned_adapter(self) -> None:
         temporary = tempfile.TemporaryDirectory()
