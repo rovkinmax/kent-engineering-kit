@@ -2815,67 +2815,10 @@ class DeliverySourceAdmissionTests(unittest.TestCase):
         self.assertEqual(json.loads(after.stdout)["result"], json.loads(before.stdout)["result"])
 
     def test_native_ingress_preserves_verified_immutable_intake_source(self):
-        self.native_adapter_fixture()
-        created = self.memory_cli({
-            "schema": "r2-request-v1",
-            "operation": "initialize-intake",
-            "invocation_id": "0baed477-3514-4ef5-b072-323303701a8c",
-            "intent": {"issue": "TEST-1"}})
-        self.assertEqual(created.returncode, 0, created.stderr)
-        intake = json.loads(created.stdout)["result"]
-        source = {"project_uid": intake["project_uid"], "task_uid": intake["task_uid"],
-                  "sha256": intake["task_binding_sha256"]}
-        source_path = self.memory_project / "tasks" / intake["task_key"] / "task.json"
-        before = source_path.read_bytes()
-        target = self.memory_project / "tasks/OSM-130/task.json"
-        rejected = self.adapter_call(
-            "workflow", "initialize-task",
-            extra={"source_refs": [{**source, "sha256": "0" * 64}]})
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertFalse(target.exists())
-        for _ in range(2):
-            accepted = self.adapter_call(
-                "workflow", "initialize-task", extra={"source_refs": [source]})
-            self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertEqual(json.loads(target.read_text())["source_refs"], [source])
-        self.assertEqual(source_path.read_bytes(), before)
-        resumed = self.adapter_call("workflow", "resolve-task")
-        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        verify_native_intake_source(self.native_adapter_fixture())
 
     def test_native_attachment_wire_roundtrip_and_bad_digest_no_write(self):
-        self.native_adapter_fixture()
-        self.initialize_memory_task(
-            "OSM-130", "task-uid",
-            [{"namespace": "kent", "project_id": "project-test", "task_id": "task-native"}])
-        content = b"\x00\xffimage\nbytes"
-        digest = hashlib.sha256(content).hexdigest()
-        env = {"HOME": str(self.home),
-               "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
-               "KENT_SESSION_ID": "session-native"}
-
-        def call(operation, body=None, **fields):
-            request = {"schema": "r2-workflow-request-v1", "operation": operation,
-                       "workspace_path": str(self.project), "task_locator": "task-native",
-                       **fields}
-            wire = json.dumps(request).encode() + (b"\n" + body if body is not None else b"")
-            return subprocess.run(
-                [sys.executable, str(self.project / ".kent/scripts/workflow-project-memory"),
-                 "workflow"], input=wire, capture_output=True, timeout=60, env=env)
-
-        bad = call("artifact-write", content, sha256="0" * 64, byte_size=len(content))
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertEqual(bad.stdout, b"")
-        self.assertFalse((self.memory_project / "tasks/OSM-130/artifacts").exists())
-        written = call("artifact-write", content, sha256=digest, byte_size=len(content))
-        self.assertEqual(written.returncode, 0, written.stderr)
-        header = json.loads(written.stdout)
-        self.assertEqual(header["schema"], "r2-artifact-response-v1")
-        self.assertEqual(Path(header["object_path"]).read_bytes(), content)
-        read = call("artifact-read", sha256=digest)
-        self.assertEqual(read.returncode, 0, read.stderr)
-        metadata, raw = read.stdout.split(b"\n", 1)
-        self.assertEqual(json.loads(metadata)["byte_size"], len(content))
-        self.assertEqual(raw, content)
+        verify_native_intake_attachment(self.native_adapter_fixture())
 
     def test_native_first_ingress_requires_storage_identity_not_current_source_ref(self):
         self.native_adapter_fixture()
@@ -3161,6 +3104,93 @@ class DeliverySourceAdmissionTests(unittest.TestCase):
             [FIXTURE_PLAN_REFERENCE],
         )
         self.assertFalse((self.project / ".todo").exists())
+
+
+def create_native_intake_fixture(add_cleanup, *, adapter_source, legacy_task_ids=("old-task",)):
+    """Create a disposable native intake fixture for source-only adapter tests."""
+    fixture = DeliverySourceAdmissionTests()
+    add_cleanup(fixture.doCleanups)
+    fixture.setUp()
+    return fixture.native_adapter_fixture(
+        legacy_task_ids=legacy_task_ids, adapter_source=adapter_source,
+    )
+
+
+def verify_native_intake_source(fixture):
+    created = fixture.memory_cli({
+        "schema": "r2-request-v1",
+        "operation": "initialize-intake",
+        "invocation_id": "0baed477-3514-4ef5-b072-323303701a8c",
+        "intent": {"issue": "TEST-1"}})
+    fixture.assertEqual(created.returncode, 0, created.stderr)
+    intake = json.loads(created.stdout)["result"]
+    source = {"project_uid": intake["project_uid"], "task_uid": intake["task_uid"],
+              "sha256": intake["task_binding_sha256"]}
+    source_path = fixture.memory_project / "tasks" / intake["task_key"] / "task.json"
+    before = source_path.read_bytes()
+    target = fixture.memory_project / "tasks/OSM-130/task.json"
+    rejected = fixture.adapter_call(
+        "workflow", "initialize-task",
+        extra={"source_refs": [{**source, "sha256": "0" * 64}]})
+    fixture.assertNotEqual(rejected.returncode, 0)
+    fixture.assertFalse(target.exists())
+    for _ in range(2):
+        accepted = fixture.adapter_call(
+            "workflow", "initialize-task", extra={"source_refs": [source]})
+        fixture.assertEqual(accepted.returncode, 0, accepted.stderr)
+    fixture.assertEqual(json.loads(target.read_text())["source_refs"], [source])
+    fixture.assertEqual(source_path.read_bytes(), before)
+    resumed = fixture.adapter_call("workflow", "resolve-task")
+    fixture.assertEqual(resumed.returncode, 0, resumed.stderr)
+
+
+def verify_native_intake_attachment(fixture):
+    fixture.initialize_memory_task(
+        "OSM-130", "task-uid",
+        [{"namespace": "kent", "project_id": "project-test", "task_id": "task-native"}])
+    content = b"\x00\xffimage\nbytes"
+    digest = hashlib.sha256(content).hexdigest()
+    env = {"HOME": str(fixture.home),
+           "PATH": str(fixture.bin) + os.pathsep + os.environ.get("PATH", ""),
+           "KENT_SESSION_ID": "session-native"}
+
+    def call(operation, body=None, **fields):
+        request = {"schema": "r2-workflow-request-v1", "operation": operation,
+                   "workspace_path": str(fixture.project), "task_locator": "task-native", **fields}
+        wire = json.dumps(request).encode() + (b"\n" + body if body is not None else b"")
+        return subprocess.run(
+            [sys.executable, str(fixture.project / ".kent/scripts/workflow-project-memory"),
+             "workflow"], input=wire, capture_output=True, timeout=60, env=env)
+
+    bad = call("artifact-write", content, sha256="0" * 64, byte_size=len(content))
+    fixture.assertNotEqual(bad.returncode, 0)
+    fixture.assertEqual(bad.stdout, b"")
+    fixture.assertFalse((fixture.memory_project / "tasks/OSM-130/artifacts").exists())
+    written = call("artifact-write", content, sha256=digest, byte_size=len(content))
+    fixture.assertEqual(written.returncode, 0, written.stderr)
+    header = json.loads(written.stdout)
+    fixture.assertEqual(header["schema"], "r2-artifact-response-v1")
+    fixture.assertEqual(Path(header["object_path"]).read_bytes(), content)
+    read = call("artifact-read", sha256=digest)
+    fixture.assertEqual(read.returncode, 0, read.stderr)
+    metadata, raw = read.stdout.split(b"\n", 1)
+    fixture.assertEqual(json.loads(metadata)["byte_size"], len(content))
+    fixture.assertEqual(raw, content)
+
+
+class NativeIntakeFixtureContractTests(unittest.TestCase):
+    def test_factory_stages_adapter_bytes_and_checks_native_intake(self):
+        template = ADAPTER_TEMPLATE.read_bytes()
+        project_adapter = template + b"\n# Test project adapter provenance.\n"
+        fixture = create_native_intake_fixture(
+            self.addCleanup, adapter_source=project_adapter,
+        )
+        self.assertEqual(
+            (fixture.project / ".kent/scripts/workflow-project-memory").read_bytes(),
+            project_adapter,
+        )
+        self.assertEqual(fixture.adapter_target.read_bytes(), template)
+        verify_native_intake_source(fixture)
 
 
 if __name__ == "__main__":
