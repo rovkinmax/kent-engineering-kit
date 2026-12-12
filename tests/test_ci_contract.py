@@ -1529,11 +1529,14 @@ class RubyNormalizerAssetTest(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
-                    "import os; os.write(1, b'x' * 2048)",
+                    (
+                        "import os; "
+                        f"os.write(1, b'x' * {ci_contract.MAX_RUBY_OUTPUT_BYTES + 1})"
+                    ),
                 ],
                 stdin=stdin,
                 timeout=timeout,
-                output_limit=1024,
+                output_limit=output_limit,
             )
 
         with (
@@ -1548,6 +1551,33 @@ class RubyNormalizerAssetTest(unittest.TestCase):
                 b"name: PR\n",
                 ".github/workflows/ci.yml",
             )
+
+    def test_normalizer_enforces_the_configured_workflow_input_limit(self) -> None:
+        oversized = b"x" * (ci_contract.MAX_WORKFLOW_BYTES + 1)
+        with (
+            mock.patch.object(ci_contract, "run_bounded_command") as bounded,
+            self.assertRaisesRegex(CiContractError, "exceeds its byte limit"),
+        ):
+            normalize_github_workflow(
+                oversized,
+                ".github/workflows/ci.yml",
+            )
+        bounded.assert_not_called()
+
+        at_limit = b"x" * ci_contract.MAX_WORKFLOW_BYTES
+        with mock.patch.object(
+            ci_contract,
+            "run_bounded_command",
+            return_value=mock.Mock(returncode=0, stdout=b"{}"),
+        ) as bounded:
+            self.assertEqual(
+                normalize_github_workflow(
+                    at_limit,
+                    ".github/workflows/ci.yml",
+                ),
+                {},
+            )
+        self.assertEqual(len(bounded.call_args.kwargs["stdin"]), ci_contract.MAX_WORKFLOW_BYTES)
 
     def test_direct_dynamic_prepare_does_not_load_the_ruby_asset(self) -> None:
         pr_url = "https://github.com/owner/repository/pull/17"
@@ -1584,6 +1614,35 @@ class RubyNormalizerAssetTest(unittest.TestCase):
         ):
             result = prepare_ci_payload(payload, gh_bin="/bin/true")
         self.assertEqual(result["transition"], "ci_prepare_pr_merged")
+
+    def test_import_does_not_open_the_ruby_asset(self) -> None:
+        source = """
+import os
+import sys
+from pathlib import Path
+
+root = sys.argv[1]
+asset_name = "ci_contract_ruby.rb"
+original_open = os.open
+
+def guarded_open(path, *args, **kwargs):
+    if isinstance(path, (str, bytes, os.PathLike)):
+        if Path(path).name == asset_name:
+            raise AssertionError("module import opened Ruby asset")
+    return original_open(path, *args, **kwargs)
+
+os.open = guarded_open
+sys.path.insert(0, root)
+import workflowkit.ci_contract
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", source, str(ROOT)],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_loader_rejects_a_noncanonical_module_path_before_ruby(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
