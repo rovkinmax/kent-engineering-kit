@@ -258,6 +258,21 @@ or creating a worktree. The installed entry point is
 
 ### Use ordinary native R2 storage
 
+For a separately authorized side-by-side install, run
+`./scripts/install-ordinary-r2 --check` to verify the five pinned runtime
+sources and view their install manifest. `--apply` installs them under
+`$HOME/.kent/ordinary-r2`, or verifies an existing exact installation.
+`source_inputs` lists the direct inputs that produced the five runtime files.
+Fresh promotion uses an exclusive directory rename on macOS or Linux.
+
+A reported interruption can leave staged files or a partial installation.
+Inspect the named stage and destination before recovery. Preserve any
+enrollment files and any contents created by another owner; verify the
+directory identities and file inventory before authorizing remediation.
+An exact existing installation can be verified through `--apply`; a partial
+tree requires owner-led recovery before a fresh install. A final sync error
+can occur after both directories have become visible.
+
 Use the qualified installed `kent-project-memory` entry point for native
 document/attachment (`workflow`) and MCP (`mcp`) requests. For native-bound
 calls, authorization is positive: genuine project/Task/current Session or

@@ -3,41 +3,43 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
+import secrets
 import stat
-import subprocess
 import sys
-import tempfile
 
 
 SCHEMA = "ordinary-r2-install-manifest-v1"
-SOURCE_DIGESTS = {
-    "templates/project/workflow-project-memory":
-        "70a8ee47a1a75553c84688c4a87cd2f7b1acd5edb4ecbf615f4061aca1a89c74",
-    "adapters/mcp/mcp-common.sh":
-        "a99e8825f7c2d6ae36b496e79fc82f5e310e79fd8cf90dd5d7ff50705ce4c9ec",
-    "adapters/mcp/kent-mcp-call":
-        "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c",
-    "adapters/mcp/kent-mcp-list":
-        "0c7ad406ce1350c5de30de5f67d4db94d3098dd372e5884cf41ee42f913a4f02",
-    "adapters/ordinary-r2/profile_source.py":
-        "6c9d5404ab23037664847809ea825dc6607a6c9970edf0e0bee453238a29f5bc",
+FILES = {
+    "bin/kent-project-memory": (
+        "adapters/ordinary-r2/kent-project-memory",
+        "b6aedf252e834e8baefd8c68dbf1c0eb21c8e6e8df2fa4b10c9eef2454350d17", 0o700,
+    ),
+    "bin/kent-mcp-call": (
+        "adapters/mcp/kent-mcp-call",
+        "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c", 0o700,
+    ),
+    "bin/kent-mcp-list": (
+        "adapters/mcp/kent-mcp-list",
+        "0c7ad406ce1350c5de30de5f67d4db94d3098dd372e5884cf41ee42f913a4f02", 0o700,
+    ),
+    "bin/mcp-common.sh": (
+        "adapters/ordinary-r2/mcp-common.sh",
+        "124f8c6ca0feaa8739eb49cb66043f32df137d1ebb1b367a649bbe96df573279", 0o600,
+    ),
+    "bin/profile_source.py": (
+        "adapters/ordinary-r2/profile_source.py",
+        "6c9d5404ab23037664847809ea825dc6607a6c9970edf0e0bee453238a29f5bc", 0o600,
+    ),
 }
-PATCH_FILES = {
-    "ordinary-facade.patch": "workflow-project-memory",
-    "mcp-common.patch": "mcp-common.sh",
-}
-INSTALLED_MODES = {
-    "bin/kent-project-memory": 0o700,
-    "bin/kent-mcp-call": 0o700,
-    "bin/kent-mcp-list": 0o700,
-    "bin/mcp-common.sh": 0o600,
-    "bin/profile_source.py": 0o600,
-}
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+MAX_RUNTIME_FILE_BYTES = 1024 * 1024
 
 
 class InstallError(ValueError):
@@ -48,118 +50,41 @@ def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def safe_source(path: Path) -> bytes:
-    try:
-        info = path.lstat()
-    except OSError as error:
-        raise InstallError("ordinary R2 source input is unavailable") from error
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_uid != os.getuid() or info.st_mode & 0o7022
-            or info.st_mode & 0o7000):
-        raise InstallError("ordinary R2 source input is unsafe")
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise InstallError("ordinary R2 source input is unavailable") from error
-    after = path.lstat()
-    if ((info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
-            != (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns)
-            or len(raw) != info.st_size):
-        raise InstallError("ordinary R2 source input changed during read")
+def file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def safe_file(path: Path | str, *, dir_fd: int | None = None, mode: int | None = None) -> bytes:
+    descriptor = os.open(path, FILE_FLAGS, dir_fd=dir_fd)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > MAX_RUNTIME_FILE_BYTES
+                or before.st_uid != os.getuid() or before.st_mode & 0o7022
+                or (mode is not None and stat.S_IMODE(before.st_mode) != mode)):
+            raise InstallError("unsafe file")
+        raw = stream.read(before.st_size + 1)
+        final = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        if (file_identity(before) != file_identity(final)
+                or file_identity(before) != file_identity(os.fstat(descriptor))
+                or len(raw) != before.st_size):
+            raise InstallError("file changed during read")
     return raw
 
 
-def apply_patch(name: str, source: bytes, patch_raw: bytes) -> bytes:
-    target = PATCH_FILES[name]
-    expected_header = f"--- {target}\n+++ {target}\n".encode()
-    if not patch_raw.startswith(expected_header):
-        raise InstallError("ordinary R2 patch target differs")
-    executable = shutil.which("patch")
-    if executable is None:
-        raise InstallError("system patch utility is unavailable")
-    with tempfile.TemporaryDirectory(prefix="ordinary-r2-patch-") as directory:
-        root = Path(directory)
-        staged = root / target
-        staged.write_bytes(source)
-        result = subprocess.run(
-            [executable, "-f", "-F0", "-p0", "-V", "none"],
-            input=patch_raw, cwd=root, capture_output=True, timeout=30, check=False,
-        )
-        if result.returncode:
-            raise InstallError("ordinary R2 patch preimage differs")
-        if sorted(path.name for path in root.iterdir()) != [target]:
-            raise InstallError("ordinary R2 patch changed its closed staging set")
-        output = staged.read_bytes()
-        if not output or staged.is_symlink() or not staged.is_file():
-            raise InstallError("ordinary R2 patch output is invalid")
-        return output
-
-
-def replace_exact(
-    source: bytes, before: bytes, after: bytes, *, expected_count: int,
-) -> bytes:
-    if source.count(before) != expected_count:
-        raise InstallError("ordinary R2 facade transformation preimage differs")
-    return source.replace(before, after)
-
-
-def complete_facade_responses(source: bytes) -> bytes:
-    source = replace_exact(
-        source,
-        b'        return {"mode": "legacy", "binding_ref": None}',
-        b'        return with_settings_root({"mode": "legacy", "binding_ref": None})',
-        expected_count=3,
-    )
-    return replace_exact(
-        source,
-        b'''    return {"mode": "r2", "binding_ref": locator, "task_key": task,
-            "project_path": str(store.path), "project_uid": store.project_uid,
-            "task_uid": store._task(task)["task_uid"]}''',
-        b'''    result = {"mode": "r2", "binding_ref": locator, "task_key": task,
-            "project_path": str(store.path), "project_uid": store.project_uid,
-            "task_uid": store._task(task)["task_uid"]}
-    return with_settings_root(result) if operation == "resolve-task" else result''',
-        expected_count=1,
-    )
-
-
 def build_files(repository: Path) -> tuple[dict[str, bytes], dict[str, str]]:
-    inputs: dict[str, bytes] = {}
-    for relative, expected in SOURCE_DIGESTS.items():
-        raw = safe_source(repository / relative)
-        if digest(raw) != expected:
-            raise InstallError(f"ordinary R2 source preimage differs: {relative}")
-        inputs[relative] = raw
-
-    patch_root = repository / "adapters/ordinary-r2"
-    patch_inputs = {
-        name: safe_source(patch_root / name)
-        for name in PATCH_FILES
-    }
-    facade = apply_patch(
-        "ordinary-facade.patch", inputs["templates/project/workflow-project-memory"],
-        patch_inputs["ordinary-facade.patch"],
-    )
-    facade = complete_facade_responses(facade)
-    common = apply_patch(
-        "mcp-common.patch", inputs["adapters/mcp/mcp-common.sh"],
-        patch_inputs["mcp-common.patch"],
-    )
-    outputs = {
-        "bin/kent-project-memory": facade,
-        "bin/kent-mcp-call": inputs["adapters/mcp/kent-mcp-call"],
-        "bin/kent-mcp-list": inputs["adapters/mcp/kent-mcp-list"],
-        "bin/mcp-common.sh": common,
-        "bin/profile_source.py": inputs["adapters/ordinary-r2/profile_source.py"],
-    }
-    manifest_inputs = {
-        **{relative: digest(raw) for relative, raw in inputs.items()},
-        **{
-            f"adapters/ordinary-r2/{name}": digest(raw)
-            for name, raw in patch_inputs.items()
-        },
-    }
-    return outputs, manifest_inputs
+    outputs, inputs = {}, {}
+    for installed, (source, expected, _mode) in FILES.items():
+        try:
+            raw = safe_file(repository / source)
+        except (InstallError, OSError) as error:
+            raise InstallError(f"ordinary R2 source input is unavailable or unsafe: {source}") from error
+        actual = digest(raw)
+        if actual != expected:
+            raise InstallError(f"ordinary R2 source preimage differs: {source}")
+        outputs[installed] = raw
+        inputs[source] = actual
+    return outputs, inputs
 
 
 def manifest(destination: Path, outputs: dict[str, bytes],
@@ -171,7 +96,7 @@ def manifest(destination: Path, outputs: dict[str, bytes],
             {
                 "path": relative,
                 "sha256": digest(raw),
-                "mode": format(INSTALLED_MODES[relative], "04o"),
+                "mode": format(FILES[relative][2], "04o"),
             }
             for relative, raw in sorted(outputs.items())
         ],
@@ -208,93 +133,136 @@ def checked_destination() -> Path:
     return kent_root / "ordinary-r2"
 
 
-def verify_existing(destination: Path, outputs: dict[str, bytes]) -> bool:
+@contextmanager
+def directory(path: Path | str, *, parent_fd: int | None = None, private: bool = True):
+    descriptor = os.open(path, DIRECTORY_FLAGS, dir_fd=parent_fd)
     try:
-        info = destination.lstat()
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid() or info.st_mode & (0o7077 if private else 0o7022):
+            raise InstallError(f"unsafe ordinary R2 directory: {path}")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def require_directory(path: Path | str, descriptor: int, *, parent_fd: int | None = None) -> None:
+    info = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+    if not os.path.samestat(info, os.fstat(descriptor)):
+        raise InstallError(f"ordinary R2 directory changed: {path}")
+
+
+def verify_existing(destination: str, parent_fd: int, outputs: dict[str, bytes]) -> bool:
+    try:
+        os.stat(destination, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return False
-    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_mode & 0o077
-            or info.st_mode & 0o7000):
-        raise InstallError("ordinary R2 destination is unsafe")
-    if set(path.name for path in destination.iterdir()) != {"bin", "enrollments"}:
-        raise InstallError("ordinary R2 destination contains unknown entries")
-    bin_dir = destination / "bin"
-    bin_info = bin_dir.lstat()
-    if (not stat.S_ISDIR(bin_info.st_mode) or stat.S_ISLNK(bin_info.st_mode)
-            or bin_info.st_uid != os.getuid() or bin_info.st_mode & 0o077
-            or bin_info.st_mode & 0o7000):
-        raise InstallError("ordinary R2 binary directory is unsafe")
-    actual_names = {f"bin/{path.name}" for path in bin_dir.iterdir()}
-    if actual_names != set(INSTALLED_MODES):
-        raise InstallError("ordinary R2 destination contains unknown files")
-    for relative, expected in outputs.items():
-        path = destination / relative
-        file_info = path.lstat()
-        if (not stat.S_ISREG(file_info.st_mode) or stat.S_ISLNK(file_info.st_mode)
-                or file_info.st_nlink != 1 or file_info.st_uid != os.getuid()
-                or stat.S_IMODE(file_info.st_mode) != INSTALLED_MODES[relative]
-                or path.read_bytes() != expected):
-            raise InstallError("ordinary R2 destination differs from manifest")
-    enrollment_dir = destination / "enrollments"
-    enrollment_info = enrollment_dir.lstat()
-    if (not stat.S_ISDIR(enrollment_info.st_mode) or stat.S_ISLNK(enrollment_info.st_mode)
-            or enrollment_info.st_uid != os.getuid() or enrollment_info.st_mode & 0o077
-            or enrollment_info.st_mode & 0o7000):
-        raise InstallError("ordinary R2 enrollment directory is unsafe")
+    with directory(destination, parent_fd=parent_fd) as target_fd:
+        if set(os.listdir(target_fd)) != {"bin", "enrollments"}:
+            raise InstallError("ordinary R2 destination contains unknown entries")
+        with directory("bin", parent_fd=target_fd) as bin_fd:
+            if {f"bin/{name}" for name in os.listdir(bin_fd)} != FILES.keys():
+                raise InstallError("ordinary R2 destination contains unknown files")
+            for relative, expected in outputs.items():
+                try:
+                    raw = safe_file(Path(relative).name, dir_fd=bin_fd, mode=FILES[relative][2])
+                except (InstallError, OSError) as error:
+                    raise InstallError("ordinary R2 destination differs from manifest") from error
+                if raw != expected:
+                    raise InstallError("ordinary R2 destination differs from manifest")
+            require_directory("bin", bin_fd, parent_fd=target_fd)
+        with directory("enrollments", parent_fd=target_fd) as enrollment_fd:
+            require_directory("enrollments", enrollment_fd, parent_fd=target_fd)
+        require_directory(destination, target_fd, parent_fd=parent_fd)
     return True
 
 
-def install(destination: Path, outputs: dict[str, bytes]) -> None:
-    if verify_existing(destination, outputs):
-        return
-    parent = destination.parent
-    stage = Path(tempfile.mkdtemp(prefix=".ordinary-r2-stage-", dir=parent))
-    reservation = None
+def exclusive_rename():
+    if sys.platform == "darwin":
+        # Darwin RENAME_EXCL (sys/stdio.h).
+        name, flag = "renameatx_np", 0x00000004
+    elif sys.platform == "linux":
+        # Linux RENAME_NOREPLACE (linux/fs.h).
+        name, flag = "renameat2", 1
+    else:
+        raise InstallError("ordinary R2 installation requires an exclusive directory rename")
     try:
-        os.chmod(stage, 0o700)
-        bin_dir = stage / "bin"
-        enrollment_dir = stage / "enrollments"
-        bin_dir.mkdir(mode=0o700)
-        enrollment_dir.mkdir(mode=0o700)
+        rename = getattr(ctypes.CDLL(None, use_errno=True), name)
+    except AttributeError as error:
+        raise InstallError("ordinary R2 exclusive directory rename is unavailable") from error
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+
+    def promote(entry: str, stage_fd: int, target_fd: int) -> None:
+        raw = os.fsencode(entry)
+        # A plain rename can overwrite an empty directory introduced after inspection.
+        if rename(stage_fd, raw, target_fd, raw, flag):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), entry)
+
+    return promote
+
+
+def stage_files(stage_fd: int, outputs: dict[str, bytes]) -> None:
+    os.mkdir("bin", mode=0o700, dir_fd=stage_fd)
+    os.mkdir("enrollments", mode=0o700, dir_fd=stage_fd)
+    with directory("bin", parent_fd=stage_fd) as bin_fd:
         for relative, raw in outputs.items():
-            path = stage / relative
+            mode = FILES[relative][2]
             descriptor = os.open(
-                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                INSTALLED_MODES[relative],
+                Path(relative).name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                mode, dir_fd=bin_fd,
             )
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(raw)
                 stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(path, INSTALLED_MODES[relative])
+                os.fchmod(descriptor, mode)
+                os.fsync(descriptor)
+        os.fsync(bin_fd)
+
+
+def install(destination: Path, outputs: dict[str, bytes]) -> None:
+    parent = destination.parent
+    name = destination.name
+    with directory(parent, private=False) as parent_fd:
+        if verify_existing(name, parent_fd, outputs):
+            require_directory(parent, parent_fd)
+            return
+        promote = exclusive_rename()
+        stage = f".ordinary-r2-stage-{secrets.token_hex(16)}"
+        os.mkdir(stage, mode=0o700, dir_fd=parent_fd)
         try:
-            os.mkdir(destination, mode=0o700)
-        except FileExistsError as error:
-            raise InstallError("ordinary R2 destination appeared during installation") from error
-        reserved = destination.lstat()
-        reservation = (reserved.st_dev, reserved.st_ino)
-        os.rename(bin_dir, destination / "bin")
-        os.rename(enrollment_dir, destination / "enrollments")
-        stage.rmdir()
-        descriptor = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    except Exception:
-        if reservation is not None:
-            try:
-                current = destination.lstat()
-                if ((current.st_dev, current.st_ino) == reservation
-                        and {path.name for path in destination.iterdir()}
-                        <= {"bin", "enrollments"}):
-                    shutil.rmtree(destination)
-            except OSError:
-                pass
-        if stage.exists():
-            shutil.rmtree(stage)
-        raise
+            with directory(stage, parent_fd=parent_fd) as stage_fd:
+                stage_files(stage_fd, outputs)
+                require_directory(parent, parent_fd)
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError as error:
+                    raise InstallError("ordinary R2 destination appeared during installation") from error
+                with directory(name, parent_fd=parent_fd) as target_fd:
+                    if os.listdir(target_fd):
+                        raise InstallError("ordinary R2 destination is no longer empty")
+                    for entry in ("bin", "enrollments"):
+                        require_directory(parent, parent_fd)
+                        require_directory(name, target_fd, parent_fd=parent_fd)
+                        require_directory(stage, stage_fd, parent_fd=parent_fd)
+                        with directory(entry, parent_fd=stage_fd) as entry_fd:
+                            promote(entry, stage_fd, target_fd)
+                            require_directory(entry, entry_fd, parent_fd=target_fd)
+                        require_directory(name, target_fd, parent_fd=parent_fd)
+                    os.fsync(target_fd)
+                    if not verify_existing(name, parent_fd, outputs):
+                        raise InstallError("ordinary R2 destination disappeared after promotion")
+                    require_directory(stage, stage_fd, parent_fd=parent_fd)
+                    os.rmdir(stage, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+                    require_directory(parent, parent_fd)
+                    require_directory(name, target_fd, parent_fd=parent_fd)
+        except (InstallError, OSError) as error:
+            # Published directories may already contain files owned by another consumer.
+            raise InstallError(
+                f"{error}; inspect retained installation state under {parent} "
+                f"(destination {name}, stage {stage})"
+            ) from error
 
 
 def main() -> int:
@@ -303,7 +271,7 @@ def main() -> int:
     mode.add_argument("--manifest", action="store_true",
                       help="print the exact installation manifest (default)")
     mode.add_argument("--check", action="store_true",
-                      help="verify source preimages and both staged patches")
+                      help="verify the five runtime sources without installing")
     mode.add_argument("--apply", action="store_true",
                       help="install the side-by-side runtime under ~/.kent/ordinary-r2")
     args = parser.parse_args()
@@ -321,7 +289,7 @@ def main() -> int:
             result["installed"] = False
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
-    except (InstallError, OSError, subprocess.SubprocessError) as error:
+    except (InstallError, OSError) as error:
         print(f"install-ordinary-r2: {error}", file=sys.stderr)
         return 2
 

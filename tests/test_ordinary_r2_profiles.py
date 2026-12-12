@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
@@ -689,6 +692,316 @@ class OrdinaryFacadeTests(unittest.TestCase):
 
 
 class InstallerTests(unittest.TestCase):
+    FILES = {
+        "bin/kent-mcp-call": (
+            "adapters/mcp/kent-mcp-call", "d8485216cbe12a03f1ef1869c919df57c2c3d6d475fdb42033455558768b000c", "0700",
+        ),
+        "bin/kent-mcp-list": (
+            "adapters/mcp/kent-mcp-list", "0c7ad406ce1350c5de30de5f67d4db94d3098dd372e5884cf41ee42f913a4f02", "0700",
+        ),
+        "bin/kent-project-memory": (
+            "adapters/ordinary-r2/kent-project-memory",
+            "b6aedf252e834e8baefd8c68dbf1c0eb21c8e6e8df2fa4b10c9eef2454350d17", "0700",
+        ),
+        "bin/mcp-common.sh": (
+            "adapters/ordinary-r2/mcp-common.sh",
+            "124f8c6ca0feaa8739eb49cb66043f32df137d1ebb1b367a649bbe96df573279", "0600",
+        ),
+        "bin/profile_source.py": (
+            "adapters/ordinary-r2/profile_source.py",
+            "6c9d5404ab23037664847809ea825dc6607a6c9970edf0e0bee453238a29f5bc", "0600",
+        ),
+    }
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.kent = self.root / ".kent"
+        self.kent.mkdir(mode=0o700)
+        self.destination = self.kent / "ordinary-r2"
+        self.installer = runpy.run_path(str(INSTALLER))["main"].__globals__
+
+    def fixture_cli(self, *options, isolated_path=False):
+        env = {**os.environ, "HOME": str(self.root)}
+        if isolated_path:
+            env["PATH"] = str(self.root / "empty-tools")
+        return subprocess.run(
+            [sys.executable, str(INSTALLER), *options],
+            env=env, text=True, capture_output=True, check=False,
+        )
+
+    def test_direct_manifest_and_apply_without_external_tools(self):
+        first = self.fixture_cli(isolated_path=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(self.fixture_cli("--manifest", isolated_path=True).stdout, first.stdout)
+        manifest = json.loads(first.stdout)
+        self.assertEqual(manifest["schema"], "ordinary-r2-install-manifest-v1")
+        self.assertFalse(manifest["installed"])
+        self.assertEqual(manifest["source_inputs"], {
+            source: sha for source, sha, _ in self.FILES.values()
+        })
+        self.assertEqual(manifest["files"], [
+            {"path": relative, "sha256": sha, "mode": mode}
+            for relative, (_, sha, mode) in sorted(self.FILES.items())
+        ])
+        self.assertEqual(manifest["entrypoints"], {
+            "workflow": str(self.destination / "bin/kent-project-memory"),
+            "mcp_call": str(self.destination / "bin/kent-mcp-call"),
+            "mcp_list": str(self.destination / "bin/kent-mcp-list"),
+        })
+        self.assertEqual(manifest["enrollment_directory"], str(self.destination / "enrollments"))
+        self.assertTrue(manifest["enrollment_required"])
+        check = self.fixture_cli("--check", isolated_path=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(json.loads(check.stdout), {
+            **{key: value for key, value in manifest.items() if key != "installed"}, "verified": True,
+        })
+        self.assertEqual(list(self.kent.iterdir()), [])
+        applied = self.fixture_cli("--apply", isolated_path=True)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(json.loads(applied.stdout), {**manifest, "installed": True})
+        for relative, (_, sha, mode) in self.FILES.items():
+            path = self.destination / relative
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), sha)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), int(mode, 8))
+
+    def test_existing_historical_runtime_preserves_enrollment_and_public_state(self):
+        fixture_bin = self.destination / "bin"
+        fixture_bin.mkdir(parents=True, mode=0o700)
+        self.destination.chmod(0o700)
+        for relative, (source, sha, mode) in self.FILES.items():
+            raw = (ROOT / source).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
+            path = self.destination / relative
+            path.write_bytes(raw)
+            path.chmod(int(mode, 8))
+        self.assertEqual({item.name for item in fixture_bin.iterdir()}, {
+            Path(item).name for item in self.FILES
+        })
+        enrollments = self.destination / "enrollments"
+        enrollments.mkdir(mode=0o700)
+        enrollment = enrollments / "existing.json"
+        enrollment.write_bytes(b"existing enrollment")
+        enrollment.chmod(0o600)
+        public = self.kent / "bin"
+        public.mkdir()
+        (public / "kent-project-memory").symlink_to("public-facade")
+        before = {path: path.lstat() for path in [
+            enrollment, fixture_bin, enrollments, public, public / "kent-project-memory",
+            *(self.destination / relative for relative in self.FILES),
+        ]}
+        result = self.fixture_cli("--apply", isolated_path=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["installed"])
+        self.assertEqual({path: path.lstat().st_ino for path in before}, {
+            path: info.st_ino for path, info in before.items()
+        })
+        self.assertEqual(enrollment.read_bytes(), b"existing enrollment")
+        self.assertEqual(os.readlink(public / "kent-project-memory"), "public-facade")
+
+    def test_each_source_drift_returns_no_installation_success(self):
+        fixture = self.root / "fixture-source"
+        fixture_installer = fixture / "scripts/install-ordinary-r2"
+        fixture_installer.parent.mkdir(parents=True)
+        fixture_installer.write_bytes(INSTALLER.read_bytes())
+        paths = []
+        for source, _, _ in self.FILES.values():
+            path = fixture / source
+            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = (ROOT / source).read_bytes()
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            paths.append((path, raw))
+
+        # Both inputs that used to be transformed now participate directly
+        # in the same fail-closed source check as the three shared inputs.
+        for path, raw in paths:
+            for kind in ("drift", "unsafe mode", "symlink", "hardlink", "missing"):
+                with self.subTest(path=path.relative_to(fixture), kind=kind):
+                    other = self.root / "source-target"
+                    other.write_bytes(raw)
+                    if kind == "drift":
+                        path.write_bytes(raw + b"\n")
+                    elif kind == "unsafe mode":
+                        path.chmod(0o622)
+                    else:
+                        path.unlink()
+                        if kind == "symlink":
+                            path.symlink_to(other)
+                        elif kind == "hardlink":
+                            os.link(other, path)
+                    result = subprocess.run(
+                        [sys.executable, str(fixture_installer), "--apply"],
+                        env={**os.environ, "HOME": str(self.root)},
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("source input" if kind != "drift" else "source preimage", result.stderr)
+                    self.assertEqual(list(self.kent.iterdir()), [])
+                    path.unlink(missing_ok=True)
+                    other.unlink()
+                    path.write_bytes(raw)
+                    path.chmod(0o600)
+
+    def test_final_fsync_failure_preserves_published_children(self):
+        real_sync = os.fsync
+        foreign = {
+            self.destination / "enrollments/external.json": b"enrolled by another owner",
+            self.destination / "bin/external": b"not installer-owned",
+        }
+        inodes = {}
+
+        def fail_at_destination(fd):
+            if self.destination.is_dir() and os.path.samestat(os.fstat(fd), self.destination.stat()):
+                for path, body in foreign.items():
+                    path.write_bytes(body)
+                    inodes[path] = path.stat().st_ino
+                raise OSError("fixture final fsync failure")
+            real_sync(fd)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(os, "fsync", side_effect=fail_at_destination),
+            patch.object(Path, "home", return_value=self.root),
+            patch.object(sys, "argv", [str(INSTALLER), "--apply"]),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(self.installer["main"](), 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("fixture final fsync failure; inspect retained installation state", stderr.getvalue())
+        for path, body in foreign.items():
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(path.stat().st_ino, inodes[path])
+
+    def test_stage_fsync_failure_preserves_stage_and_creates_no_destination(self):
+        outputs, _ = self.installer["build_files"](ROOT)
+
+        def fail_stage_sync(_fd):
+            stage, = self.kent.iterdir()
+            (stage / "enrollments/foreign").write_bytes(b"preserve")
+            raise OSError("fixture stage fsync failure")
+
+        with patch.object(os, "fsync", side_effect=fail_stage_sync):
+            with self.assertRaisesRegex(ValueError, "fixture stage fsync failure; inspect retained installation state"):
+                self.installer["install"](self.destination, outputs)
+        self.assertFalse(self.destination.exists())
+        stage, = self.kent.iterdir()
+        self.assertEqual((stage / "enrollments/foreign").read_bytes(), b"preserve")
+
+    def test_stage_write_failure_leaves_destination_absent(self):
+        outputs, _ = self.installer["build_files"](ROOT)
+        real_open = os.open
+
+        def fail_output_open(path, flags, mode=0o777, *, dir_fd=None):
+            if flags & os.O_WRONLY and path == "kent-mcp-call":
+                raise OSError("fixture write failure")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with patch.object(os, "open", side_effect=fail_output_open):
+            with self.assertRaisesRegex(ValueError, "fixture write failure; inspect retained installation state"):
+                self.installer["install"](self.destination, outputs)
+        self.assertFalse(self.destination.exists())
+        stage, = self.kent.iterdir()
+        self.assertEqual((stage / "bin/kent-project-memory").read_bytes(), outputs["bin/kent-project-memory"])
+
+    def test_mkdir_contender_keeps_its_destination_and_enrollment(self):
+        outputs, _ = self.installer["build_files"](ROOT)
+        real_mkdir = os.mkdir
+        foreign = self.destination / "enrollments/external.json"
+
+        def mkdir_with_contender(path, mode=0o777, *, dir_fd=None):
+            if path == self.destination.name:
+                real_mkdir(self.destination, 0o700)
+                real_mkdir(foreign.parent, 0o700)
+                foreign.write_bytes(b"another installer")
+            return real_mkdir(path, mode, dir_fd=dir_fd)
+
+        with patch.object(os, "mkdir", side_effect=mkdir_with_contender):
+            with self.assertRaisesRegex(ValueError, "destination appeared during installation"):
+                self.installer["install"](self.destination, outputs)
+        self.assertEqual(list(self.destination.iterdir()), [foreign.parent])
+        self.assertEqual(foreign.read_bytes(), b"another installer")
+
+    def test_each_promotion_failure_preserves_published_and_staged_data(self):
+        for slot in ("bin", "enrollments"):
+            with self.subTest(slot=slot):
+                with tempfile.TemporaryDirectory(dir=self.kent) as fixture:
+                    destination = Path(fixture) / self.destination.name
+                    outputs, _ = self.installer["build_files"](ROOT)
+                    promote = self.installer["exclusive_rename"]()
+
+                    def fail_promotion(entry, stage_fd, target_fd):
+                        if entry == slot:
+                            stage, = destination.parent.glob(".ordinary-r2-stage-*")
+                            (stage / entry / "foreign").write_bytes(b"staged content")
+                            raise OSError(f"fixture {entry} promotion failure")
+                        promote(entry, stage_fd, target_fd)
+
+                    with patch.dict(self.installer, {"exclusive_rename": lambda: fail_promotion}):
+                        with self.assertRaisesRegex(ValueError, f"fixture {slot} promotion failure"):
+                            self.installer["install"](destination, outputs)
+                    stage, = destination.parent.glob(".ordinary-r2-stage-*")
+                    self.assertEqual((stage / slot / "foreign").read_bytes(), b"staged content")
+                    expected_entries = {"bin"} if slot == "enrollments" else set()
+                    self.assertEqual({path.name for path in destination.iterdir()}, expected_entries)
+                    inventory = {path.relative_to(destination) for path in destination.rglob("*")}
+                    with self.assertRaisesRegex(ValueError, "unknown entries"):
+                        self.installer["install"](destination, outputs)
+                    self.assertEqual({path.relative_to(destination) for path in destination.rglob("*")}, inventory)
+
+    def test_swapped_reservation_preserves_foreign_inode_after_each_promotion_check(self):
+        for slot in ("bin", "enrollments"):
+            with self.subTest(slot=slot):
+                with tempfile.TemporaryDirectory(dir=self.kent) as fixture:
+                    destination = Path(fixture) / self.destination.name
+                    displaced = destination.with_name("displaced-reservation")
+                    outputs, _ = self.installer["build_files"](ROOT)
+                    promote = self.installer["exclusive_rename"]()
+                    foreign_inode = None
+
+                    def swap_reservation(entry, stage_fd, target_fd):
+                        nonlocal foreign_inode
+                        if entry == slot:
+                            destination.rename(displaced)
+                            destination.mkdir(mode=0o700)
+                            foreign_inode = destination.stat().st_ino
+                            (destination / "sentinel").write_bytes(b"preserve")
+                        promote(entry, stage_fd, target_fd)
+
+                    with patch.dict(self.installer, {"exclusive_rename": lambda: swap_reservation}):
+                        with self.assertRaisesRegex(ValueError, "directory changed"):
+                            self.installer["install"](destination, outputs)
+                    self.assertEqual(destination.stat().st_ino, foreign_inode)
+                    self.assertEqual(list(destination.iterdir()), [destination / "sentinel"])
+                    self.assertEqual((destination / "sentinel").read_bytes(), b"preserve")
+
+    def test_empty_foreign_target_slot_is_not_replaced(self):
+        for slot in ("bin", "enrollments"):
+            with self.subTest(slot=slot):
+                with tempfile.TemporaryDirectory(dir=self.kent) as fixture:
+                    destination = Path(fixture) / self.destination.name
+                    occupied = destination / slot
+                    outputs, _ = self.installer["build_files"](ROOT)
+                    promote = self.installer["exclusive_rename"]()
+                    foreign_inode = None
+
+                    def add_foreign_slot(entry, stage_fd, target_fd):
+                        nonlocal foreign_inode
+                        if entry == slot:
+                            occupied.mkdir(mode=0o700)
+                            foreign_inode = occupied.stat().st_ino
+                        promote(entry, stage_fd, target_fd)
+
+                    with patch.dict(self.installer, {"exclusive_rename": lambda: add_foreign_slot}):
+                        with self.assertRaises(ValueError) as failure:
+                            self.installer["install"](destination, outputs)
+                    self.assertIsInstance(failure.exception.__cause__, FileExistsError)
+                    self.assertEqual(occupied.stat().st_ino, foreign_inode)
+                    self.assertEqual(list(occupied.iterdir()), [])
+
     def test_installs_idempotently_only_in_disposable_home_and_refuses_drift(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve() / "home"
@@ -750,13 +1063,13 @@ class KitWorkflowEntryTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def test_actual_kit_workflow_entry_uses_external_profile_and_protected_cas(self):
+    def qualified_entry(self, project_key, project_uid):
         fixture = self.fixture
         _installed, primary, native_environment = fixture.native_adapter_fixture()
         memory = {
             "root": str(fixture.root),
-            "project_key": "kent-engineering-kit",
-            "project_uid": "bd9ed394-c5df-4eff-9363-6e0616a54f9a",
+            "project_key": project_key,
+            "project_uid": project_uid,
             "legacy_task_ids": [],
         }
         fixture.receipt["project_memory"] = memory
@@ -773,14 +1086,14 @@ class KitWorkflowEntryTests(unittest.TestCase):
         )
         self.assertEqual(install.returncode, 0, install.stderr)
         sidecar = fixture.home / ".kent/ordinary-r2/bin/kent-project-memory"
-        settings = fixture.root.parent / "kit-settings"
+        settings = fixture.root.parent / "external-settings"
         (settings / ".kent").mkdir(parents=True)
         profile_path = settings / ".kent/workflow-profile.toml"
         profile_path.write_text(
             "[project_memory]\n"
             f'root = "{fixture.root}"\n'
-            'project_key = "kent-engineering-kit"\n'
-            'project_uid = "bd9ed394-c5df-4eff-9363-6e0616a54f9a"\n'
+            f'project_key = "{project_key}"\n'
+            f'project_uid = "{project_uid}"\n'
             'mode = "r2"\n\n'
             "[commands]\n"
             'plan_contract_accept = ".kent/scripts/workflow-plan-contract-accept"\n'
@@ -831,6 +1144,13 @@ class KitWorkflowEntryTests(unittest.TestCase):
         store = ProjectMemory.initialize(
             fixture.root, memory["project_key"], memory["project_uid"],
         )
+        env = {**native_environment, "HOME": str(fixture.home)}
+        return sidecar, primary, profile_path, store, env
+
+    def test_actual_kit_workflow_entry_uses_external_profile_and_protected_cas(self):
+        sidecar, primary, profile_path, store, native_environment = self.qualified_entry(
+            "kent-engineering-kit", "bd9ed394-c5df-4eff-9363-6e0616a54f9a",
+        )
 
         def call(operation, *, native=False, environment=None, **fields):
             request = {
@@ -839,10 +1159,7 @@ class KitWorkflowEntryTests(unittest.TestCase):
                 "workspace_path": str(primary),
                 **fields,
             }
-            env = {
-                **native_environment,
-                "HOME": str(fixture.home),
-            }
+            env = native_environment.copy()
             if native:
                 env.pop("KENT_TASK_ID", None)
                 env.pop("KENT_SESSION_ID", None)
@@ -873,6 +1190,7 @@ class KitWorkflowEntryTests(unittest.TestCase):
         ))
         initialized = call("initialize-task")
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        self.assertNotIn("settings_root", json.loads(initialized.stdout)["result"])
         task_binding = store.path / "tasks/OSM-130/task.json"
         task_bytes = task_binding.read_bytes()
         self.assertEqual(json.loads(task_bytes)["external_refs"][0]["project_id"], STORAGE_PROJECT)
@@ -880,6 +1198,7 @@ class KitWorkflowEntryTests(unittest.TestCase):
         prefixed = call("resolve-task", environment={"NATIVE_PREFIX": "1"})
         self.assertEqual((bare.returncode, prefixed.returncode), (0, 0), bare.stderr + prefixed.stderr)
         self.assertEqual(json.loads(bare.stdout), json.loads(prefixed.stdout))
+        self.assertEqual(json.loads(bare.stdout)["result"]["settings_root"], str(profile_path.parent.parent))
         self.assertEqual(task_binding.read_bytes(), task_bytes)
 
         first = call(
@@ -925,11 +1244,87 @@ class KitWorkflowEntryTests(unittest.TestCase):
         self.assertIsNotNone(store.accepted_head("OSM-130"))
         profile_path.write_text(profile)
 
-        control = fixture.store.publish(
+        control = self.fixture.store.publish(
             "knowledge/control", None, "unrelated project remains\n",
             operation_id="control",
         )
-        self.assertEqual(fixture.store.read("knowledge/control").token, control.token)
+        self.assertEqual(self.fixture.store.read("knowledge/control").token, control.token)
+
+    def test_actual_installed_facade_binds_call_and_list_to_appsome_settings(self):
+        sidecar, primary, profile, store, env = self.qualified_entry("appsome", "project-a")
+        init = subprocess.run(
+            [str(sidecar), "workflow"], cwd=primary, env=env,
+            input=json.dumps({
+                "schema": "r2-workflow-request-v1", "operation": "initialize-task", "workspace_path": str(primary),
+            }),
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(init.returncode, 0, init.stderr + init.stdout)
+        settings_root = profile.parent.parent
+        launcher_relative = ".kent/adapters/mcp/design-provider"
+        launcher = settings_root / launcher_relative
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o700)
+        policy = launcher.with_name("policy")
+        policy.write_text("#!/bin/sh\necho read-only\n")
+        policy.chmod(0o700)
+        workspace_policy = primary / ".kent/adapters/mcp/policy"
+        workspace_policy.parent.mkdir(parents=True)
+        workspace_policy.write_text("#!/bin/sh\necho read-only\n")
+        workspace_policy.chmod(0o700)
+        decoy = workspace_policy.parent / "figma-api-server.sh"
+        decoy.write_text("#!/bin/sh\nexit 0\n")
+        decoy.chmod(0o700)
+
+        args_log = self.fixture.home / "mcporter-arguments"
+        fake_transport = self.fixture.bin / "mcporter"
+        fake_transport.write_text(
+            f"#!{sys.executable}\n"
+            "from pathlib import Path\n"
+            "import json, sys\n"
+            f"with Path({str(args_log)!r}).open('a') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "print('{\"result\":\"fixture-response\"}')\n"
+        )
+        fake_transport.chmod(0o700)
+        original_profile = profile.read_text()
+
+        def invoke(command, *args):
+            invocation = store.new_invocation("OSM-130")["invocation_id"]
+            result = subprocess.run(
+                [str(sidecar.with_name(command)), *args, "--invocation-id", invocation],
+                cwd=primary, env=env, text=True, capture_output=True, timeout=60,
+            )
+            return result, invocation
+
+        profile.write_text(original_profile + f'\n[mcp_servers]\n"figma-api" = "{launcher_relative}"\n')
+        called, call_id = invoke("kent-mcp-call", "figma-api.inspect", "credential=fixture-private", "--quiet")
+        self.assertEqual((called.returncode, called.stdout), (0, ""), called.stderr)
+        call_receipt = store.read_invocation("OSM-130", call_id)
+        self.assertEqual(call_receipt["state"], "finished")
+        self.assertNotIn("fixture-private", json.dumps(call_receipt))
+        self.assertNotIn("fixture-response", json.dumps(call_receipt))
+
+        profile.write_text(original_profile + f'\n[adapters]\nfigma_api_server = "{launcher_relative}"\n')
+        listed, list_id = invoke("kent-mcp-list", "figma-api", "--schema")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout), {"result": "fixture-response"})
+        self.assertEqual(store.read_invocation("OSM-130", list_id)["state"], "finished")
+        logs = [json.loads(line) for line in args_log.read_text().splitlines()]
+        self.assertEqual([line[:3] for line in logs], [
+            ["call", "--stdio", str(launcher)], ["list", "--stdio", str(launcher)],
+        ])
+
+        policy.unlink()
+        blocked, _ = invoke("kent-mcp-call", "figma-api.inspect", "--quiet")
+        self.assertEqual((blocked.returncode, blocked.stdout), (2, ""), blocked.stderr)
+        self.assertIn("mcp_policy_hook_failed", blocked.stderr)
+        profile.write_text(original_profile)
+        refused, _ = invoke("kent-mcp-list", "figma-api", "--schema")
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stderr)
+        self.assertIn("authoritative Appsome Figma launcher missing", refused.stderr)
+        self.assertEqual(len(args_log.read_text().splitlines()), 2)
 
 
 if __name__ == "__main__":
