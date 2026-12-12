@@ -1154,19 +1154,19 @@ class RevisionPreflightTest(unittest.TestCase):
         profile.write_text(
             profile.read_text().replace(
                 "required_adapters = []",
-                'required_adapters = ["mobile_resource_lock"]',
+                'required_adapters = ["mobile_evidence_audit"]',
             )
             + (
                 "\n[adapters]\n"
-                "mobile_resource_lock = "
-                '".kent/adapters/mobile/emulator-resource-lock.sh"\n'
+                "mobile_evidence_audit = "
+                '".kent/adapters/mobile/mobile-evidence-audit.sh"\n'
             )
         )
         self.commit_all(root, "Require mobile resource lock")
 
         with self.assertRaisesRegex(
             RevisionPreflightError,
-            "required path not found.*emulator-resource-lock",
+            "required path not found.*mobile-evidence-audit",
         ):
             preflight_project_revision(root, "HEAD")
 
