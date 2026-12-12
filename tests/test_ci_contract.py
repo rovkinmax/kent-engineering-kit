@@ -1279,23 +1279,26 @@ jobs:
         self.assertEqual(job["effective_permissions"], {"contents": "read"})
         self.assertEqual(job["runs_on"], "ubuntu-latest")
         self.assertTrue(job["runner_environment_asserted"])
-        self.assertNotIn("RUNNER_ENVIRONMENT", job["effective_environment"])
-        checkout = [step for step in job["steps"] if step["uses"].startswith("actions/checkout@")]
-        self.assertEqual(len(checkout), 2)
-        for step in checkout:
-            self.assertRegex(step["uses"], r"^actions/checkout@[0-9a-f]{40}$")
-            self.assertIs(step["with"]["persist-credentials"], False)
-        self.assertEqual(checkout[0]["with"]["path"], "source")
-        self.assertEqual(checkout[1]["with"]["path"], "legacy-android-fixture")
-        self.assertEqual(checkout[1]["with"]["ref"], "87c685aa614bd5d6ae4272078500533ca25a571d")
-        self.assertFalse(job["checkout_persist_credentials"])
-        for step in job["steps"]:
-            self.assertNotIn("RUNNER_ENVIRONMENT", step["effective_environment"])
-            self.assertFalse(step["secret_refs"])
+        self.assertEqual(job["effective_environment"], {})
         self.assertEqual(
-            [step["run"] for step in job["steps"] if step["uses"] == ""],
+            [(event["name"], event["branches"]) for event in source["events"]],
+            [("pull_request", []), ("push", ["main"])],
+        )
+        checkout = [step for step in job["steps"] if step["uses"].startswith("actions/checkout@")]
+        self.assertEqual(len(checkout), 1)
+        self.assertRegex(checkout[0]["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout[0]["with"], {"persist-credentials": False, "path": "source"})
+        self.assertIs(checkout[0]["with"]["persist-credentials"], False)
+        self.assertFalse(job["checkout_persist_credentials"])
+        checkout_step, assert_hosted, validate = job["steps"]
+        self.assertEqual(checkout_step, checkout[0])
+        self.assertTrue(all(step["effective_environment"] == {} for step in job["steps"]))
+        self.assertTrue(all(not step["secret_refs"] for step in job["steps"]))
+        self.assertEqual(
+            [assert_hosted["run"], validate["run"]],
             ['test "$RUNNER_ENVIRONMENT" = github-hosted', "./scripts/validate"],
         )
+        self.assertEqual(validate["effective_working_directory"], "source")
 
     def test_source_only_validation_does_not_create_installed_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

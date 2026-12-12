@@ -17,16 +17,8 @@ jobs:
         with:
           persist-credentials: false
           path: source
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: 87c685aa614bd5d6ae4272078500533ca25a571d
-          path: legacy-android-fixture
       - name: Assert hosted runner
         run: test "$RUNNER_ENVIRONMENT" = github-hosted
       - name: Validate source tree
         working-directory: source
-        env:
-          KIT_REQUIRE_LEGACY_ANDROID_PAIR: "1"
-          KIT_TEST_LEGACY_ANDROID_ROOT: ${{ github.workspace }}/legacy-android-fixture
         run: ./scripts/validate

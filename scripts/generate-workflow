@@ -133,7 +133,9 @@ def main() -> int:
     elif args.label.strip():
         raise SpecError("--label is supported only with smoke-lab")
 
-    profile = ProjectProfile.load(args.project)
+    profile = ProjectProfile.load(args.project, check_files=False)
+    profile.validate_current_adapter_ownership()
+    profile.validate(check_files=True)
     if args.kind == "smoke-lab":
         spec = build_smoke_lab_workflow(profile, label=args.label)
     else:

@@ -18,6 +18,9 @@ PR_MERGE_STRATEGIES = {"auto", "merge", "squash", "rebase"}
 BRANCH_IDENTITY_POLICIES = {"task", "jira", "github_issue"}
 DELIVERY_RELIABILITY_POLICIES = {"v1"}
 CONTEXT_MANIFEST_KEYS = {"plan", "implement", "review", "smoke", "delivery"}
+_RETIRED_KIT_ANDROID_ADAPTERS = frozenset({
+    "android_apk_install", "android_tools", "mobile_resource_lock", "resource_lease",
+})
 PACKAGE_PUBLISH_TOPOLOGY = "manual-package-publish-after-main"
 PROJECT_MEMORY_COMMANDS = {
     "project_memory": ".kent/scripts/workflow-project-memory",
@@ -267,7 +270,7 @@ class ProjectProfile:
     native_release: bool = False
 
     @classmethod
-    def load(cls, project_root: Path) -> "ProjectProfile":
+    def load(cls, project_root: Path, *, check_files: bool = True) -> "ProjectProfile":
         root = project_root.expanduser().resolve()
         profile_path = root / ".kent" / "workflow-profile.toml"
         if not profile_path.is_file():
@@ -277,7 +280,7 @@ class ProjectProfile:
             contents = profile_path.read_text()
         except OSError as error:
             raise SpecError(f"cannot load project profile {profile_path}: {error}") from error
-        return cls.from_toml(root, contents, source=str(profile_path))
+        return cls.from_toml(root, contents, source=str(profile_path), check_files=check_files)
 
     @classmethod
     def from_toml(
@@ -396,6 +399,16 @@ class ProjectProfile:
         )
         profile.validate(check_files=check_files)
         return profile
+
+    def validate_current_adapter_ownership(self) -> None:
+        """Admission for current sync/generation; historical profile readers still parse old bindings."""
+        retired = sorted(_RETIRED_KIT_ANDROID_ADAPTERS.intersection(self.kit_managed_adapters))
+        if retired:
+            raise SpecError(
+                "retired Kit-managed Android adapters in kit_managed_adapters: "
+                f"{', '.join(retired)}; select project-owned adapters or remove "
+                "obsolete mappings through the project procedure"
+            )
 
     def validate(self, *, check_files: bool = True) -> None:
         if self.schema_version not in {3, 4}:

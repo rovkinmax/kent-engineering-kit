@@ -7,7 +7,7 @@ supply platform targeting, installation, login, resource and evidence adapters.
 
 Load the project's canonical operation policy before applying these defaults.
 Applicable original authority recorded there may permit account changes,
-credential use, retries and reset of owned pool resources without another question.
+credential use, retries and reset of owned disposable resources without another question.
 Do not transfer one project's authority to another project, production targets,
 private devices or another owner. Secret use does not permit secret disclosure.
 Authentication alone does not prohibit useful scoped diagnostics. Concrete human
@@ -15,16 +15,15 @@ budgets remain binding; there is no universal one-attempt budget or requirement
 to restore disposable account data. Restore state when the scenario or protected
 resource policy requires it.
 
-## Opt-in standalone resource leases
+## Disposable runtime ownership
 
-Projects may opt into the separate
-[resource-lease integration](resource-lease-integration.md) for newly managed
-pool devices. This does not replace the legacy lock protocol for existing
-consumers or permit mixing legacy devices into the new pool. The project
-procedure chooses one protocol explicitly and retains that binding through
-checkpoint, all device operations and cleanup. Existing retained runs finish
-under their original protocol. New consumers require compatible freshly loaded
-instructions, the pinned CLI and project configuration.
+For fresh Workflow Smoke and Connected verification, the selected project
+procedure qualifies disposable ownership and the exact test endpoint before
+device effects. It binds the runtime and operation to the genuine native
+owner and keeps that binding through renewal, checkpoint, evidence and
+settlement. Standalone use follows the project's separately qualified
+interface. Retained runs settle through the original owner, reader and
+pinned runtime.
 
 ## Installation And App-Data Safety
 
@@ -107,11 +106,12 @@ This generic contract grants no project-specific credential authority.
 
 ## Interaction Proof
 
-For Workflow Smoke, verify current Task/Session identity through the qualified
-profile identity command and choose an eligible exact target/form factor.
-Persist the adapter's validated resource/token result before device actions.
-Script owners use [typed Script leases](mobile-script-lease-contract.md),
-never impersonate Sessions or place Script tokens in evidence.
+For Workflow Smoke and Connected verification, use the qualified project
+operation to verify current Task and native Session or Script identity.
+Bind the project owner's validated private receipt to the eligible resource,
+generation and exact endpoint before device actions. A Script invocation uses
+its genuine native identity. Keep private provider credentials and receipts
+in the owner's private custody.
 
 Required Workflow evidence setup must succeed before acquisition/install/input. Use permitted
 project evidence commands; missing persistence capability is not permission
@@ -155,19 +155,12 @@ not mark Smoke/checklists complete. Preserve original exception locators for
 the same account/environment/action/scope; do not ask again for accessible
 existing authority.
 
-Checkpoints bind verified Task short/native identity, resource and lease owner.
-Never invent/replace inherited Session UUIDs or borrow historical ownership.
-Read exact command-specific acquisition output, validate it and retain Session
-tokens only in the permitted private checkpoint, never comments/reports.
-
-Resume only the exact checkpoint resource/token after Task-binding checks.
-A failed resume does not authorize fallback discovery. For lost acquisition
-output, `resume-owned` requires guarded proof of one valid same-Task owner,
-never merely sole occupancy. If no target was persisted, inventory only
-eligible resources; multiple same-Task matches are ambiguous.
-
-Preserve the adapter's actual TTL and guarded first-writer policy; TTL alone
-is not ownership/recovery proof. Unknown, malformed, foreign or mismatched
-records remain preserved. A legacy native-ID owner needs verified native/
-short-ID mapping. Read back `unlocked` after release; locked/failed readback
-is unresolved cleanup.
+Checkpoints bind the verified Task identity, original operation and owned
+resource to the qualified project procedure. Recover an interrupted operation
+using the same original receipt, native authority and resource generation.
+For lost output, use the original reader to reconcile ownership, actual
+outcome and process settlement before deciding any next action. Preserve
+unknown or mismatched records as unresolved custody. Require the owner's
+terminal release and exact endpoint readback before declaring cleanup
+complete. Context refresh or export failure preserves the original effect
+status and all attempt limits.

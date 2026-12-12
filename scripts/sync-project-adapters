@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,19 +20,18 @@ from workflowkit.profile import ProjectProfile
 
 
 ADAPTER_TEMPLATES = {
-    "resource_lease": REPO_ROOT / "templates" / "project" / "resource-lease-client",
     "jira_api": REPO_ROOT / "templates" / "project" / "jira-api.sh",
     "mobile_evidence_audit": (
         REPO_ROOT / "templates" / "project" / "mobile-evidence-audit.sh"
     ),
-    "android_apk_install": (
-        REPO_ROOT / "templates" / "project" / "android-apk-install-preserve"
-    ),
-    "mobile_resource_lock": (
-        REPO_ROOT / "templates" / "project" / "emulator-resource-lock.sh"
-    ),
     "sentry_issues": REPO_ROOT / "templates" / "project" / "sentry-issues.sh",
 }
+PROJECT_PROFILE = Path(".kent/workflow-profile.toml")
+RETAINED_ANDROID_SIBLINGS = (
+    "android_tools_native.py",
+    "android_tools_evidence.py",
+    "android_tools_custody.py",
+)
 
 
 @dataclass(frozen=True)
@@ -146,6 +144,19 @@ class PlannedSynchronization:
     status: str
 
 
+@dataclass(frozen=True)
+class DeclaredTarget:
+    kind: str
+    key: str
+    path: Path
+    source: Path | None
+    active: bool = True
+
+    @property
+    def label(self) -> str:
+        return f"{self.kind}s.{self.key}"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Synchronize declared Kent Engineering Kit project adapters."
@@ -164,10 +175,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def project_target(project_root: Path, configured_path: str) -> Path:
+def project_target(project_root: Path, configured_path: str, *, managed: bool = False) -> Path:
     relative = Path(configured_path)
     if relative.is_absolute():
         raise ValueError(f"adapter path must be project-relative: {configured_path}")
+    if managed and ".." in relative.parts:
+        raise ValueError(f"managed target path must not contain '..': {configured_path}")
 
     target = project_root
     parts = [part for part in relative.parts if part not in ("", ".")]
@@ -225,33 +238,6 @@ def validate_project_owned_target(
         raise ValueError(
             f"project-owned {kind} is not executable: {target}"
         )
-
-
-def validate_legacy_android_delegate(target: Path) -> None:
-    marker = target.with_name(f"{target.name}.project-owned")
-    hint = "install the project-owned android_tools delegate and its digest marker"
-    try:
-        mode = marker.lstat().st_mode
-        if not stat.S_ISREG(mode) or mode & 0o022:
-            raise ValueError("invalid project-owned marker file")
-        with marker.open("rb") as stream:
-            pin = re.fullmatch(rb"sha256:([a-f0-9]{64})\n", stream.read(73))
-        if pin is None:
-            raise ValueError("invalid project-owned marker digest")
-        validate_project_owned_target(target, kind="android_tools delegate")
-        if target.lstat().st_mode & 0o022:
-            raise ValueError("android_tools delegate is writable by group or others")
-        with target.open("rb") as stream:
-            delegate = stream.read(4097)
-        if len(delegate) > 4096 or not delegate.startswith(b"#!/bin/sh\n"):
-            raise ValueError("expected a small POSIX shell android_tools delegate")
-        if hashlib.sha256(delegate).hexdigest().encode() != pin[1]:
-            raise ValueError("android_tools delegate differs from its project-owned marker")
-        for name in ("android_tools_native.py", "android_tools_evidence.py", "android_tools_custody.py"):
-            if os.path.lexists(target.with_name(name)):
-                raise ValueError("legacy Android bundle siblings must be resolved by the project owner")
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{hint}: {error}") from error
 
 
 def plan_synchronization(
@@ -331,104 +317,110 @@ def validate_schema4_command_versions(profile: ProjectProfile) -> None:
             )
 
 
+def declared_targets(profile: ProjectProfile, project_root: Path) -> list[DeclaredTarget]:
+    schema4 = profile.schema_version == 4
+    managed_adapter_keys = set(profile.kit_managed_adapters)
+    managed_command_keys = set(profile.kit_managed_commands)
+    targets: list[DeclaredTarget] = []
+
+    for key, configured_path in sorted(profile.adapters.items()):
+        if not configured_path:
+            continue
+        managed = key in managed_adapter_keys
+        source = ADAPTER_TEMPLATES.get(key) if managed else None
+        if managed and source is None:
+            raise ValueError(f"no toolkit template exists for managed adapter {key!r}")
+        path = project_target(project_root, configured_path, managed=managed)
+        targets.append(DeclaredTarget("adapter", key, path, source))
+
+    for key, configured_path in sorted(profile.commands.items()):
+        if not configured_path:
+            continue
+        template = COMMAND_TEMPLATES.get(key)
+        active = schema4 or (template is not None and key not in V2_COMMANDS)
+        if schema4:
+            managed = key in managed_command_keys and (
+                key not in V2_COMMANDS or profile.runtime_contracts_v2_2()
+            )
+        else:
+            managed = active
+        if managed and template is None:
+            raise ValueError(f"no toolkit template exists for managed command {key!r}")
+        path = project_target(project_root, configured_path, managed=managed)
+        source = template.source if managed and template is not None else None
+        targets.append(DeclaredTarget("command", key, path, source, active=active))
+    return targets
+
+
+def portable_path_key(path: Path, root: Path) -> tuple[str, ...]:
+    return tuple(
+        unicodedata.normalize("NFC", part).casefold()
+        for part in path.relative_to(root).parts
+    )
+
+
+def validate_write_targets(targets: list[DeclaredTarget], root: Path) -> None:
+    profile_path = root / PROJECT_PROFILE
+    profile_referent = profile_path.resolve()
+    protected = [profile_path]
+    if profile_referent != profile_path and profile_referent.is_relative_to(root):
+        protected.append(profile_referent)
+    resolved = [target.path.resolve() for target in targets]
+    for target, path in zip(targets, resolved, strict=True):
+        if target.kind == "adapter" and target.key == "android_tools":
+            # Reserve the sibling names themselves, including absent or dangling paths.
+            for name in (*RETAINED_ANDROID_SIBLINGS, f"{path.name}.project-owned"):
+                protected.append(path.with_name(name))
+
+    keys = [portable_path_key(path, root) for path in resolved]
+    reservations = [(key, target.label) for key, target in zip(keys, targets, strict=True)]
+    reservations.extend(
+        (portable_path_key(path, root), str(path.relative_to(root))) for path in protected
+    )
+    for index, target in enumerate(targets):
+        if target.source is None:
+            continue
+        key = keys[index]
+        for other_index, (other_key, other_label) in enumerate(reservations):
+            if index == other_index:
+                continue
+            depth = min(len(key), len(other_key))
+            if key[:depth] == other_key[:depth]:
+                raise ValueError(f"target collision: {target.label} overlaps {other_label}")
+        try:
+            info = target.path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError(f"managed target must not have multiple hard links: {target.path}")
+
+
 def plan_project_synchronization(
     profile: ProjectProfile,
     project_root: Path,
     *,
     update: bool,
 ) -> tuple[list[PlannedSynchronization], dict[str, list[dict[str, str]]]]:
-    schema4 = profile.schema_version == 4
-    if schema4:
+    profile.validate_current_adapter_ownership()
+    if profile.schema_version == 4:
         validate_schema4_command_versions(profile)
-    managed_adapter_keys = set(profile.kit_managed_adapters)
-    managed_command_keys = set(profile.kit_managed_commands)
+    targets = declared_targets(profile, project_root)
+    validate_write_targets(targets, project_root)
+
     plans: list[PlannedSynchronization] = []
     results = {"adapters": [], "commands": []}
-
-    for key, configured_path in sorted(profile.adapters.items()):
-        if not configured_path:
+    for target in targets:
+        if not target.active:
             continue
-        target = project_target(project_root, configured_path)
-        if key == "android_tools" and key in managed_adapter_keys:
-            validate_legacy_android_delegate(target)
-            status_label = "project-owned"
-        elif key in managed_adapter_keys:
-            source = ADAPTER_TEMPLATES.get(key)
-            if source is None:
-                raise ValueError(
-                    f"no toolkit template exists for managed adapter {key!r}"
-                )
-            plan = plan_synchronization(
-                source,
-                target,
-                key=key,
-                update=update,
-            )
-            plans.append(plan)
-            status_label = plan.status
+        if target.source is None:
+            validate_project_owned_target(target.path, kind=target.kind)
+            status = "project-owned"
         else:
-            validate_project_owned_target(
-                target,
-                kind="adapter",
-            )
-            status_label = "project-owned"
-        results["adapters"].append(
-            {
-                "adapter": key,
-                "status": status_label,
-                "target": str(target),
-            }
-        )
-
-    for key, configured_path in sorted(profile.commands.items()):
-        if not configured_path:
-            continue
-        template = COMMAND_TEMPLATES.get(key)
-        target = project_target(project_root, configured_path)
-        if not schema4 and (template is None or key in V2_COMMANDS):
-            continue
-        if not schema4 or key in managed_command_keys:
-            if (
-                schema4 and key in V2_COMMANDS
-                and not profile.runtime_contracts_v2_2()
-            ):
-                validate_project_owned_target(
-                    target,
-                    kind="command",
-                )
-                status_label = "project-owned"
-                results["commands"].append(
-                    {
-                        "command": key,
-                        "status": status_label,
-                        "target": str(target),
-                    }
-                )
-                continue
-            if template is None:
-                raise ValueError(
-                    f"no toolkit template exists for managed command {key!r}"
-                )
-            plan = plan_synchronization(
-                template.source,
-                target,
-                key=key,
-                update=update,
-            )
+            plan = plan_synchronization(target.source, target.path, key=target.key, update=update)
             plans.append(plan)
-            status_label = plan.status
-        else:
-            validate_project_owned_target(
-                target,
-                kind="command",
-            )
-            status_label = "project-owned"
-        results["commands"].append(
-            {
-                "command": key,
-                "status": status_label,
-                "target": str(target),
-            }
+            status = plan.status
+        results[f"{target.kind}s"].append(
+            {target.kind: target.key, "status": status, "target": str(target.path)}
         )
     return plans, results
 
@@ -436,7 +428,7 @@ def plan_project_synchronization(
 def main() -> int:
     args = parse_args()
     project_root = args.project.expanduser().resolve()
-    profile_path = project_root / ".kent" / "workflow-profile.toml"
+    profile_path = project_root / PROJECT_PROFILE
     if not profile_path.is_file():
         raise ValueError(f"project profile not found: {profile_path}")
 

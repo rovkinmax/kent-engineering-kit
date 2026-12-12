@@ -77,13 +77,14 @@ Portable servers are added separately:
 ./scripts/audit-mobile-schema
 ```
 
-The managed `mobile` server uses mcporter's default ephemeral lifecycle. Mobile workflows must
-list devices, acquire the project resource lock, and pass `platform` plus the
-exact locked `deviceId` to every target-specific call. Process-local
-`device set` / `get_target` state is not a valid cross-call target guarantee.
+The managed `mobile` server uses mcporter's default ephemeral lifecycle. Mobile
+workflows follow the project's qualified disposable ownership procedure and
+pass `platform` plus the exact owned `deviceId` to every target-specific call.
+Process-local `device set` / `get_target` state is not a valid cross-call
+target guarantee.
 The adapter enforces explicit device addressing for `screen`, `input`, `ui`,
 and `app`. It rejects generic `system` and `flow` calls because their current
-schema cannot prove one exact locked device; use the project's exact platform
+schema cannot prove one exact owned device; use the project's exact platform
 adapter (`adb -s`, simulator UDID, or equivalent) instead of an implicit MCP
 target.
 
@@ -231,59 +232,41 @@ task context exists. Resolve and mute remain approval-gated delivery decisions.
 Android projects with conditional or required runtime Smoke declare:
 
 ```toml
-required_adapters = ["mobile_resource_lock", "mobile_evidence_audit"]
-kit_managed_adapters = ["mobile_resource_lock", "mobile_evidence_audit"]
+required_adapters = ["android_tools", "mobile_evidence_audit"]
+kit_managed_adapters = ["mobile_evidence_audit"]
 
 [adapters]
-mobile_resource_lock = ".kent/adapters/mobile/emulator-resource-lock.sh"
+android_tools = ".kent/adapters/android/android-tools"
 mobile_evidence_audit = ".kent/adapters/mobile/mobile-evidence-audit.sh"
 ```
 
-Synchronize the committed project-local adapter:
+Synchronize the Kit-managed evidence audit and validate the project-owned
+Android delegate:
 
 ```bash
 ./scripts/sync-project-adapters --project /path/to/project
 ```
 
-Use `--update` only after reviewing a differing project copy. The adapter keeps
-machine-wide locks under `~/.kent/runtime/resource-locks`, separates emulators
-from physical devices, and requires token-matched release. A managed worktree
-therefore carries the executable while still coordinating with every other
-Kent session on the machine.
-
-### Mobile resource-lock interface
-
-Use the qualified profile identity command before acquisition. Preserve genuine
-current Session identity and verified Task short-ID lease ownership. Full
-binding, recovery and preservation rules belong to the
-[Mobile Smoke contract](../contracts/mobile-smoke-contract.md).
-
-The stdout API is command-specific: `acquire` emits a bare token, while
-`acquire-any` emits exactly `resource=<id>` and then `token=<value>`. Parse the
-selected command's complete output, validate it, and checkpoint the resource
-and token before device operations. `status` redacts tokens. After token-matched
-release or trap cleanup, read back the exact resource and require `unlocked`;
-otherwise cleanup remains unresolved. The detailed checkpoint and recovery
-rules live in
-[`contracts/mobile-smoke-contract.md`](../contracts/mobile-smoke-contract.md).
-
-`required_adapters` is platform-neutral: profiles list the executable adapters
-their workflow contract cannot operate without. These adapters do not choose a
-device policy for the project. Project procedures still define whether an
-emulator may be started, whether a physical device is allowed, the
-APK/application target, and the runtime evidence required.
+Use `--update` only after reviewing a differing project copy. The project
+procedure qualifies disposable ownership, the exact owned endpoint,
+application target, evidence and settlement. Use the genuine Task and
+Session or Script identity for native Workflow operations. The
+[Mobile Smoke contract](../contracts/mobile-smoke-contract.md) describes
+ownership and evidence obligations. The project also owns qualification
+and installation of its [Android runtime](../docs/android-tools-bundle-qualification.md).
 
 `kit_managed_adapters` is the explicit subset synchronized from toolkit
-templates. Required adapters outside that list are project-owned.
+templates. `required_adapters` lists executable dependencies; all declared
+adapters outside the managed subset are project-owned. Sync verifies
+project-owned executable paths and checks the entire managed write set for
+collisions before writing. This protection includes the profile itself and
+reserved historical sibling paths beside the Android delegate.
 
-An existing profile may retain its historical `android_tools` managed entry
-when the profile bytes are pinned by its installed controller. Place
-`<delegate filename>.project-owned` beside the project-owned POSIX shell
-delegate, containing a single `sha256:<lowercase hex digest>` line terminated
-by LF. Adapter sync verifies the marker, delegate and absence of legacy
-Python siblings in both modes, and reports `project-owned`. Missing or
-mismatched files require project-owner repair. New profiles register the
-delegate outside the managed subset.
+Current adapter sync and generic workflow generation reject `android_tools`,
+`android_apk_install`, `mobile_resource_lock` and `resource_lease` in
+`kit_managed_adapters`. Under the project owner's migration procedure, keep
+needed paths as project-owned and retire unused declarations. Preserve
+historical files, receipts and compatible pinned tooling for retained owners.
 
 `mobile_evidence_audit` fails closed when evidence contains broad-log
 artifacts, common authentication/account payload markers, or symlinks. It

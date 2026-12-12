@@ -303,8 +303,10 @@ Fix/Smoke checkpoints contain next action, completed/remaining work and mutation
 ledger through the qualified helper. Reconcile Git, Task, resource and effect
 state before skipping or repeating work. Unknown effects block replay; existing
 budgets and restrictions survive all identity/context changes.
-Mobile procedures conditionally use [Smoke](mobile-smoke-contract.md) and
-[Script lease](mobile-script-lease-contract.md) contracts.
+Workflow Smoke and Connected verification use the selected project's
+qualified disposable ownership procedure and the
+[Mobile Smoke contract](mobile-smoke-contract.md). Preserve genuine Task
+and Session or Script identity and settle through the original receipt.
 
 ## Final compliance
 
@@ -462,9 +464,10 @@ release adapters. URLs, secrets, wrappers and policy remain project-owned.
 explicit synchronized subset. Validate paths before approved writes; no
 automatic migration or activation.
 
-The [adapter ownership rules](../adapters/README.md) document read-only
-validation of a project-owned Android delegate for historical profiles
-whose managed classification is pinned.
+The [adapter ownership rules](../adapters/README.md) document project-owned
+Android delegates, the managed write preflight and the current-tool
+admission check. Historical consumers retain their compatible pinned
+tooling and original ownership bindings.
 
 Schema/versioned profile, release and command interfaces are defined by the
 loader and [example profile](project-profile.example.toml). Platform details
