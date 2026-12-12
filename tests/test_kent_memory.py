@@ -422,6 +422,31 @@ if args == ['--version']:
         self.native_cli(version=b"2.15.0\n")
         self.refused(b"primary Project identity changed", "read", "notes")
 
+    def test_modern_preserves_physical_git_root_before_kent_path_normalization(self):
+        store = self.prepare_modern(historical=True)
+        store.publish("knowledge/notes", None, "Only the registered sibling may read this")
+        for suffix in (" ", "\t", "\r", "\n", "\u00a0"):
+            physical_root = self.f.project.with_name(self.f.project.name + suffix)
+            subprocess.run(["git", "init", "-q", str(physical_root)], capture_output=True, check=True)
+            git = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=physical_root)
+            self.assertEqual(git, os.fsencode(physical_root) + b"\n")
+            with self.subTest(suffix=suffix):
+                self.refused(b"Kent CLI would change the Project path", "read", "notes", cwd=physical_root)
+                self.assertEqual(self.calls(), [["--version"]])
+        self.assertEqual(self.success("read", "notes"), b"Only the registered sibling may read this")
+
+    def test_modern_refuses_unaddressable_default_before_kent_path_confirmation(self):
+        self.prepare_modern()
+        physical_root = self.f.project.with_name(self.f.project.name + " ")
+        subprocess.run(["git", "init", "-q", str(physical_root)], capture_output=True, check=True)
+        self.workspace_pages = {0: self.page(0, [dict(self.primary_row, root_path=str(physical_root))])}
+        self.native_cli(version=b"2.15.0\n")
+        self.refused(b"Kent CLI would change the Project path", "read", "--project", NATIVE_UUID, "notes")
+        self.assertEqual(self.calls(), [
+            ["--version"], ["project", "list", "--json"],
+            ["project", "workspaces", "--project", NATIVE_UUID, "--offset", "0", "--limit", "100", "--json"],
+        ])
+
     def test_modern_task_records_and_storage_recheck(self):
         store = self.prepare_modern(external=True, historical=True)
         f = self.f

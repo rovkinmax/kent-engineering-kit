@@ -145,12 +145,24 @@ def select_project(adapter, selector, here):
         raise ValueError("project not resolved; use --project with its registered name or ID") from error
 
 
-def physical_git_root(here):
+def physical_git_root(here, *, exact=False):
     root = subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"], cwd=here,
-        text=True, stderr=subprocess.DEVNULL, timeout=15,
-    ).strip()
-    return Path(root).resolve(strict=True)
+        text=not exact, stderr=subprocess.DEVNULL, timeout=15,
+    )
+    if not exact:
+        return Path(root.strip()).resolve(strict=True)
+    if not root.endswith(b"\n") or not os.path.isabs(root[:-1]):
+        raise ValueError("invalid physical Git root")
+    return Path(os.fsdecode(root[:-1])).resolve(strict=True)
+
+
+def require_kent_project_path(root):
+    # The path is already absolute and canonical. Go's strings.TrimSpace also
+    # strips trailing Unicode whitespace, excluding Python's four separators.
+    last = str(root)[-1]
+    if last.isspace() and last not in "\x1c\x1d\x1e\x1f":
+        raise ValueError("Kent CLI would change the Project path")
 
 
 def project_uuid(value):
@@ -187,6 +199,7 @@ def reserved_project_selector(selector):
 
 
 def modern_path_identity(adapter, root, native=None):
+    require_kent_project_path(root)
     arguments = ["project", str(root)]
     if native is not None:
         arguments += ["--project", native]
@@ -198,7 +211,7 @@ def modern_path_identity(adapter, root, native=None):
 
 def select_modern_project(adapter, selector, here):
     if selector is None:
-        native, key = modern_path_identity(adapter, physical_git_root(here))
+        native, key = modern_path_identity(adapter, physical_git_root(here, exact=True))
         return native, key, False
 
     reserved = reserved_project_selector(selector)
@@ -287,6 +300,7 @@ def modern_primary_workspace(adapter, native, key, here):
     if len(defaults) != 1:
         raise ValueError("native workspace catalog must have one default")
     root, workspace_id = defaults[0]
+    require_kent_project_path(root)
     primary = adapter.git_root(str(root))
     if modern_path_identity(adapter, primary, native) != (native, key):
         raise ValueError("primary Project identity changed")
