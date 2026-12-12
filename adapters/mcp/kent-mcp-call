@@ -399,21 +399,58 @@ mobile_tool_mutates() {
   esac
 }
 
+select_bound_policy_hook() {
+  local status
+  bound_policy_identity=""
+  if bound_policy_hook="$(resolve_project_policy_hook "$root")"; then
+    bound_policy_identity="$(mcp_selected_file_identity "$bound_policy_hook" executable)" || {
+      printf 'mcp_policy_hook_failed: selected policy is not a readable regular executable\n' >&2
+      return 2
+    }
+  else
+    status=$?
+    [[ "$status" == 1 ]] || return 2
+    bound_policy_hook=""
+  fi
+}
+
 target_requires_mutation_approval() {
   local target_name="$1"
   local action_name="$2"
   local target_server="${target_name%%.*}"
   local target_tool="${target_name#*.}"
-  local policy_hook policy_result policy_exit
+  local policy_hook="" policy_result policy_exit current_identity
 
-  if policy_hook="$(resolve_project_policy_hook "$(workspace_root)")"; then
+  if [[ "${bound_call:-false}" == true ]]; then
+    policy_hook="$bound_policy_hook"
+  else
+    policy_hook="$(resolve_project_policy_hook "$(workspace_root)")" || policy_hook=""
+  fi
+  if [[ -n "$policy_hook" ]]; then
     set +e
-    policy_result="$("$policy_hook" "$target_name" "$action_name")"
+    if [[ "${bound_call:-false}" == true ]]; then
+      policy_result="$(
+        "$policy_hook" "$target_name" "$action_name" 2>/dev/null | mcp_bound_policy_result
+      )"
+    else
+      policy_result="$("$policy_hook" "$target_name" "$action_name")"
+    fi
     policy_exit=$?
     set -e
+    if [[ "${bound_call:-false}" == true ]]; then
+      current_identity="$(mcp_selected_file_identity "$policy_hook" executable)" || current_identity=""
+      if [[ "$current_identity" != "$bound_policy_identity" ]]; then
+        printf 'mcp_authorization_changed: selected policy changed during evaluation\n' >&2
+        exit 2
+      fi
+    fi
     if [[ $policy_exit -ne 0 ]]; then
-      printf 'mcp_policy_hook_failed: %s exited %s\n' \
-        "$policy_hook" "$policy_exit" >&2
+      if [[ "${bound_call:-false}" == true ]]; then
+        printf 'mcp_policy_hook_failed: selected policy exited %s\n' "$policy_exit" >&2
+      else
+        printf 'mcp_policy_hook_failed: %s exited %s\n' \
+          "$policy_hook" "$policy_exit" >&2
+      fi
       exit 2
     fi
     case "$policy_result" in
@@ -425,8 +462,12 @@ target_requires_mutation_approval() {
         ;;
       ""|inherit) ;;
       *)
-        printf 'mcp_policy_invalid: %s returned %s\n' \
-          "$policy_hook" "$policy_result" >&2
+        if [[ "${bound_call:-false}" == true ]]; then
+          printf 'mcp_policy_invalid: selected policy returned an invalid classification\n' >&2
+        else
+          printf 'mcp_policy_invalid: %s returned %s\n' \
+            "$policy_hook" "$policy_result" >&2
+        fi
         exit 2
         ;;
     esac
@@ -516,14 +557,25 @@ if is_mobile_server "$server" && [[ "$tool" != "device" ]] &&
   exit 2
 fi
 
+bound_call=false
+if declare -F mcp_call_context_key >/dev/null; then
+  bound_call=true
+  root="$(workspace_root)"
+  mcp_resolve_binding "$root" "$standalone_binding" "$task_locator" || exit 2
+  bound_context="$(mcp_call_context_key)" || exit 2
+  select_bound_policy_hook || exit 2
+fi
+
 if target_requires_mutation_approval "$target" "$action" &&
   [[ "$allow_mutate" != true ]]; then
   printf 'mutating_mcp_requires_allow: %s requires --allow-mutate\n' "$target" >&2
   exit 2
 fi
 
-root="$(workspace_root)"
-mcp_resolve_binding "$root" "$standalone_binding" "$task_locator"
+if [[ "$bound_call" != true ]]; then
+  root="$(workspace_root)"
+  mcp_resolve_binding "$root" "$standalone_binding" "$task_locator"
+fi
 r2_mode=false
 # shellcheck disable=SC2154
 if [[ "$mcp_mode" == "r2" ]]; then
@@ -540,18 +592,79 @@ elif [[ -n "$invocation_id" || -n "$standalone_binding" ]]; then
   printf 'mcp_r2_binding_required: invocation controls cannot fall back to legacy mode\n' >&2
   exit 2
 fi
+select_call_inputs() {
+  local status
+  config=""
+  config_display=""
+  launcher=""
+  if [[ "$server" == "mobile" ]]; then
+    config="$(mcporter_home_config_path)" || return 2
+    [[ -f "$config" ]] || {
+      printf 'mcporter_global_mobile_missing: run configure-mcporter --apply; expected %s\n' \
+        "$config" >&2
+      return 2
+    }
+    config_display="mcporter-global-mobile"
+  else
+    config="$(resolve_mcp_config "$root")" || return 2
+    config_display="${config:-mcporter-default}"
+    if [[ "$server" == "serena" ]]; then
+      launcher="$(resolve_serena_command "$config")" || return 2
+    elif launcher="$(resolve_project_server_command "$root" "$server")"; then
+      config_display="project-stdio:$launcher"
+    else
+      status=$?
+      [[ "$status" == 1 ]] || return "$status"
+      launcher=""
+    fi
+  fi
+}
+
+call_inputs_key() {
+  local transport_identity launcher_path launcher_identity="" config_identity=""
+  transport_identity="$(mcp_selected_file_identity "$transport_command" executable)" || return 2
+  if [[ -n "$launcher" ]]; then
+    case "$launcher" in
+      /*) launcher_path="$launcher" ;;
+      */*) launcher_path="$root/$launcher" ;;
+      *) launcher_path="$(cd -- "$root" && type -P -- "$launcher")" || return 2 ;;
+    esac
+    [[ "$launcher_path" == /* ]] || launcher_path="$root/$launcher_path"
+    launcher_identity="$(mcp_selected_file_identity "$launcher_path" executable)" || return 2
+  fi
+  if [[ -n "$config" ]]; then
+    config_identity="$(mcp_selected_file_identity "$config" config)" || return 2
+  fi
+  mcp_sha256_fields "$bound_policy_hook" "$bound_policy_identity" \
+    "$transport_command" "$transport_identity" "$launcher" "$launcher_identity" \
+    "$config_display" "$config" "$config_identity"
+}
+
+# Run comparisons in a subshell so refreshed values never reach the ledger
+# requests or replace the already prepared transport command.
+confirm_bound_call() (
+  local current_context current_inputs
+  if [[ "$1" == resolve ]]; then
+    root="$(workspace_root)" || return 2
+    mcp_resolve_binding "$root" "$standalone_binding" "$task_locator" || return 2
+    current_context="$(mcp_call_context_key)" || return 2
+    [[ "$current_context" == "$bound_context" ]] || return 2
+  fi
+  select_bound_policy_hook || return 2
+  select_call_inputs || return 2
+  transport_command="$(type -P mcporter)" || return 2
+  current_inputs="$(call_inputs_key)" || return 2
+  [[ "$current_inputs" == "$bound_inputs" ]]
+)
+
 require_mcporter
-if [[ "$server" == "mobile" ]]; then
-  config="$(mcporter_home_config_path)"
-  [[ -f "$config" ]] || {
-    printf 'mcporter_global_mobile_missing: run configure-mcporter --apply; expected %s\n' \
-      "$config" >&2
+select_call_inputs
+if [[ "$bound_call" == true ]]; then
+  if ! transport_command="$(type -P mcporter)" ||
+    ! bound_inputs="$(call_inputs_key)"; then
+    printf 'mcp_authorization_changed: selected transport input could not be verified\n' >&2
     exit 2
-  }
-  config_display="mcporter-global-mobile"
-else
-  config="$(resolve_mcp_config)"
-  config_display="${config:-mcporter-default}"
+  fi
 fi
 tmp_out="$(mktemp)"
 tmp_err="$(mktemp)"
@@ -561,26 +674,20 @@ trap 'rm -f "$tmp_out" "$tmp_err" "$tmp_safe_out" "$tmp_safe_err"' EXIT
 
 cmd=(mcporter)
 if [[ "$server" == "serena" ]]; then
-  serena_cmd="$(resolve_serena_command "$config")"
   serena_args=()
   while IFS= read -r -d '' arg; do
     serena_args+=("$arg")
   done < <(serena_stdio_args "$root")
-  cmd+=(call --stdio "$serena_cmd" "${serena_args[@]}" "$tool" "${args[@]}")
+  cmd+=(call --stdio "$launcher" "${serena_args[@]}" "$tool" "${args[@]}")
 elif [[ "$server" == "mobile" ]]; then
   cmd+=(--config "$config" --root "$root" call "$target" "${args[@]}")
-elif project_server_cmd="$(resolve_project_server_command "$root" "$server")"; then
+elif [[ -n "$launcher" ]]; then
   project_server_args=()
   while IFS= read -r -d '' arg; do
     project_server_args+=("$arg")
   done < <(project_server_stdio_args "$root" "$server")
-  config_display="project-stdio:$project_server_cmd"
-  cmd+=(call --stdio "$project_server_cmd" "${project_server_args[@]}" "$tool" "${args[@]}")
+  cmd+=(call --stdio "$launcher" "${project_server_args[@]}" "$tool" "${args[@]}")
 else
-  resolver_status=$?
-  if [[ "$resolver_status" -ne 1 ]]; then
-    exit "$resolver_status"
-  fi
   [[ -z "$config" ]] || cmd+=(--config "$config")
   cmd+=(--root "$root" call "$target" "${args[@]}")
 fi
@@ -612,8 +719,26 @@ if [[ "$r2_mode" == true ]]; then
       "$hash_matches_regex" "${#marker_literals[@]}" "${marker_literals[@]}" \
       "${#cmd[@]}" "${cmd[@]}"
   )" || exit $?
+fi
+
+if [[ "$bound_call" == true ]] && ! confirm_bound_call resolve >/dev/null 2>&1; then
+  printf 'mcp_authorization_changed: could not confirm the selected MCP context and inputs\n' >&2
+  exit 2
+fi
+
+if [[ "$r2_mode" == true ]]; then
   mcp_begin_invocation "$invocation_id" "$request_sha256" \
     "$permitted_metadata" || exit $?
+fi
+
+if [[ "$bound_call" == true ]]; then
+  if [[ "$r2_mode" == true ]] && ! confirm_bound_call local >/dev/null 2>&1; then
+    printf 'mcp_authorization_changed: selected MCP inputs changed before dispatch\n' >&2
+    mcp_finish_invocation "$invocation_id" 2 mcp_authorization_changed "" || exit 2
+    exit 2
+  fi
+  # Keep the original command spelling in the persisted request fingerprint.
+  cmd[0]="$transport_command"
 fi
 
 set +e

@@ -691,10 +691,16 @@ write_hash_tokens_fixture() {
   done
 }
 
-"$call_adapter" --self-test
-
 args_log="$tmp/call-args"
-"$call_adapter" --self-test
+self_test_trace="$home/.kent/mcp-protocol.jsonl"
+self_test_before="$(wc -l <"$self_test_trace" | tr -d '[:space:]')"
+public_alias="$tmp/public-kent-mcp-call"
+ln -s "$repo_root/adapters/mcp/kent-mcp-call" "$public_alias"
+run_adapter "$args_log" "$call_adapter" --self-test
+run_adapter "$args_log" "$public_alias" --self-test
+test "$(wc -l <"$self_test_trace" | tr -d '[:space:]')" = "$self_test_before"
+run_adapter "$args_log" "$public_alias" example.inspect --allow-mutate >/dev/null
+grep -Fx -- "example.inspect" "$args_log" >/dev/null
 
 run_adapter "$args_log" "$call_adapter" example.inspect --allow-mutate >/dev/null
 grep -Fx -- "--config" "$args_log" >/dev/null
@@ -1826,7 +1832,7 @@ test "$(wc -l <"$call_count_file" | tr -d '[:space:]')" = "$r2_calls_start"
 no_token_requests="$tmp/r2-no-token-requests.jsonl"
 sed -n "$((r2_trace_start + 1)),$ p" "$home/.kent/mcp-protocol.jsonl" \
   >"$no_token_requests"
-jq -se 'length == 2 and all(.[]; .operation == "resolve-mcp")' \
+jq -se 'length == 1 and .[0].operation == "resolve-mcp"' \
   "$no_token_requests" >/dev/null
 
 list_trace_start="$(wc -l <"$home/.kent/mcp-protocol.jsonl" | tr -d '[:space:]')"

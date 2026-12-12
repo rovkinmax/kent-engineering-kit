@@ -39,7 +39,7 @@ resolve_mcp_config() {
   local root primary root_name project_name
   local global_value project_value workspace_value process_value config_path
 
-  root="$(workspace_root)"
+  root="${1:-$(workspace_root)}"
   primary="$(primary_workspace_root "$root")"
   root_name="$(basename "$root")"
   project_name="$(basename "$primary")"
@@ -373,10 +373,55 @@ except (UnicodeError, ValueError, TypeError, json.JSONDecodeError, RecursionErro
 '
 }
 
+mcp_validate_memory_response() {
+  python3 -c '
+import json
+import math
+import sys
+
+
+def unique_object(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+limit = 65536
+raw = sys.stdin.buffer.read(limit + 2)
+body = raw[:-1] if raw.endswith(b"\n") else raw
+if len(body) > limit:
+    print("mcp_project_memory_invalid_response: response exceeds limit", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    if b"\0" in body:
+        raise ValueError
+    response = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_float=finite_float, parse_constant=finite_float)
+    if (not isinstance(response, dict) or response.keys() != {"result", "schema"}
+            or response["schema"] != "r2-mcp-response-v1"
+            or not isinstance(response["result"], dict)):
+        raise ValueError
+except (ValueError, RecursionError):
+    print("mcp_project_memory_invalid_response: unexpected response schema", file=sys.stderr)
+    raise SystemExit(2)
+sys.stdout.buffer.write(body + b"\n")
+'
+}
+
 mcp_memory_send_request() {
   local request="$1"
   local body_path="${2-}"
-  local adapter response response_bytes status
+  local adapter response
   adapter="$(mcp_memory_adapter)"
   if [[ "$HOME" != /* || ! -x "$adapter" ]]; then
     printf 'mcp_project_memory_unavailable: %s is not executable\n' \
@@ -384,38 +429,14 @@ mcp_memory_send_request() {
     return 2
   fi
 
-  if [[ -n "$body_path" ]]; then
-    response="$(
-      {
-        printf '%s\n' "$request"
+  response="$(
+    {
+      printf '%s\n' "$request"
+      if [[ -n "$body_path" ]]; then
         cat "$body_path"
-      } | "$adapter" mcp
-    )" || {
-      status=$?
-      return "$status"
-    }
-  else
-    response="$(printf '%s\n' "$request" | "$adapter" mcp)" || {
-      status=$?
-      return "$status"
-    }
-  fi
-
-  response_bytes="$(printf '%s' "$response" | wc -c | tr -d '[:space:]')"
-  if [[ ! "$response_bytes" =~ ^[0-9]+$ ]] ||
-    ((response_bytes > 65536)); then
-    printf 'mcp_project_memory_invalid_response: response exceeds limit\n' >&2
-    return 2
-  fi
-  if ! jq -e '
-    type == "object" and
-    (keys == ["result","schema"]) and
-    .schema == "r2-mcp-response-v1" and
-    (.result | type == "object")
-  ' <<<"$response" >/dev/null; then
-    printf 'mcp_project_memory_invalid_response: unexpected response schema\n' >&2
-    return 2
-  fi
+      fi
+    } | "$adapter" mcp | mcp_validate_memory_response
+  )" || return
   printf '%s\n' "$response"
 }
 
@@ -469,11 +490,11 @@ mcp_resolve_binding() {
   mcp_settings_mcp_servers_present=false
   if [[ "$mode" == "r2" ]]; then
     binding_ref="$(
-      jq -ce '
+      jq -ceS '
         .result.binding_ref |
         select(type == "object" and keys == ["path","sha256"] and
-          (.path | type == "string" and startswith("/") and
-            endswith("/task.json")) and
+          (.path | type == "string" and startswith("/") and endswith("/task.json") and
+            (explode | all(.[]; . >= 32))) and
           (.sha256 | type == "string" and test("^[0-9a-f]{64}$")))
       ' <<<"$response"
     )" || {
@@ -487,7 +508,8 @@ mcp_resolve_binding() {
     mcp_settings_root="$(
       jq -er '.result.settings_root | select(type == "string" and startswith("/") and
         (contains("/../") | not) and (endswith("/..") | not) and
-        (endswith("/") | not) and (contains("\\") | not))' <<<"$response"
+        (endswith("/") | not) and (contains("\\") | not) and
+        (explode | all(.[]; . >= 32)))' <<<"$response"
     )" || {
       printf 'mcp_project_memory_invalid_response: external settings root missing\n' >&2
       return 2
@@ -506,7 +528,7 @@ mcp_resolve_binding() {
   fi
   if jq -e '.result | has("settings_mcp_servers")' <<<"$response" >/dev/null; then
     mcp_settings_mcp_servers_json="$(
-      jq -ce '
+      jq -ceS '
         .result.settings_mcp_servers |
         select(type == "object" and
           (to_entries | all(.[]; (.key | type == "string" and
@@ -523,6 +545,65 @@ mcp_resolve_binding() {
 
 mcp_validate_invocation_id() {
   [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+mcp_call_context_key() {
+  mcp_sha256_fields "$mcp_workspace_path" "$mcp_mode" "$mcp_binding_ref_json" \
+    "$mcp_standalone_binding_json" "$mcp_task_locator_json" \
+    "$mcp_settings_root" "$mcp_settings_project_key" \
+    "$mcp_settings_mcp_servers_present" "$mcp_settings_mcp_servers_json"
+}
+
+mcp_bound_policy_result() {
+  python3 -c '
+import sys
+
+raw = sys.stdin.buffer.read(33)
+value = raw.rstrip(b"\n")
+if len(raw) > 32 or value not in (b"", b"inherit", b"read-only", b"mutating", b"blocked"):
+    value = b"invalid"
+sys.stdout.buffer.write(value)
+'
+}
+
+mcp_selected_file_identity() {
+  python3 - "$1" "$2" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+path, kind = sys.argv[1:]
+limit = 64 * 1024 * 1024
+
+def stamp(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_mode,
+            metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+try:
+    canonical = os.path.realpath(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as selected:
+        initial = os.fstat(selected.fileno())
+        if (not stat.S_ISREG(initial.st_mode) or initial.st_size > limit
+                or (kind == "executable" and not os.access(path, os.X_OK))):
+            raise ValueError
+        digest = hashlib.sha256()
+        remaining = limit
+        while chunk := selected.read(min(remaining + 1, 65536)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError
+            digest.update(chunk)
+        identity = stamp(initial)
+        if (identity != stamp(os.fstat(selected.fileno()))
+                or identity != stamp(os.stat(path)) or canonical != os.path.realpath(path)):
+            raise ValueError
+    print(hashlib.sha256(os.fsencode(canonical) + b"\0"
+                         + repr(identity).encode() + digest.digest()).hexdigest())
+except (OSError, ValueError):
+    raise SystemExit(2)
+PY
 }
 
 mcp_sha256_fields() {
@@ -546,12 +627,17 @@ print(hashlib.sha256(canonical).hexdigest())
 '
 }
 
+mcp_invocation_reconcile() {
+  printf 'mcp_invocation_%s_uncertain: read-invocation %s; do not replay\n' "$1" "$2" >&2
+}
+
 mcp_begin_invocation() {
   local invocation_id="$1"
   local request_sha256="$2"
   local metadata_json="$3"
   local request response state owner
 
+  mcp_owner_token=""
   request="$(
     mcp_memory_request_json "begin-invocation" "$mcp_workspace_path" \
       "$mcp_binding_ref_json" "$mcp_standalone_binding_json" \
@@ -559,21 +645,26 @@ mcp_begin_invocation() {
       request_sha256 string "$request_sha256" \
       permitted_metadata json "$metadata_json"
   )" || return
-  response="$(mcp_memory_send_request "$request")" || return
-  state="$(jq -er '.result.state | select(. == "started" or . == "unknown" or . == "finished")' \
-    <<<"$response")" || {
-    printf 'mcp_project_memory_invalid_response: invocation state missing\n' >&2
+  response="$(mcp_memory_send_request "$request")" || {
+    mcp_invocation_reconcile begin "$invocation_id"
+    return 2
+  }
+  state="$(jq -er '
+    .result |
+    if .state == "started" then
+      select(.owner_token | type == "string" and length == 64 and test("^[0-9a-f]{64}$")) | .state
+    elif .state == "unknown" or .state == "finished" then
+      select(has("owner_token") | not) | .state
+    else empty end
+  ' <<<"$response")" || {
+    mcp_invocation_reconcile begin "$invocation_id"
     return 2
   }
 
-  mcp_owner_token=""
   case "$state" in
     started)
-      owner="$(
-        jq -er '.result.owner_token | select(type == "string" and
-          test("^[0-9a-f]{64}$"))' <<<"$response"
-      )" || {
-        printf 'mcp_project_memory_invalid_response: invocation owner missing\n' >&2
+      owner="$(jq -er '.result.owner_token' <<<"$response")" || {
+        mcp_invocation_reconcile begin "$invocation_id"
         return 2
       }
       mcp_owner_token="$owner"
@@ -587,6 +678,10 @@ mcp_begin_invocation() {
       printf 'mcp_invocation_unknown: started receipt has no terminal result; read-invocation %s; do not replay\n' \
         "$invocation_id" >&2
       return 5
+      ;;
+    *)
+      mcp_invocation_reconcile begin "$invocation_id"
+      return 2
       ;;
   esac
 }
@@ -666,7 +761,7 @@ mcp_finish_invocation() {
   local exit_code="$2"
   local error_code="$3"
   local object_sha256="${4-}"
-  local request response state
+  local request response
 
   request="$(
     mcp_memory_request_json "finish-invocation" "$mcp_workspace_path" \
@@ -676,14 +771,19 @@ mcp_finish_invocation() {
       exit_code int "$exit_code" \
       error_code string "$error_code" \
       object_sha256 digest-or-null "$object_sha256"
-  )" || return
-  response="$(mcp_memory_send_request "$request")" || return
-  state="$(jq -er '.result.state | select(. == "finished")' \
-    <<<"$response")" || {
-    printf 'mcp_project_memory_invalid_response: terminal receipt missing\n' >&2
+  )" || {
+    mcp_invocation_reconcile finish "$invocation_id"
     return 2
   }
-  [[ "$state" == "finished" ]]
+  response="$(mcp_memory_send_request "$request")" || {
+    mcp_invocation_reconcile finish "$invocation_id"
+    return 2
+  }
+  if ! jq -e '.result.state == "finished"' <<<"$response" >/dev/null; then
+    printf 'mcp_project_memory_invalid_response: terminal receipt missing\n' >&2
+    mcp_invocation_reconcile finish "$invocation_id"
+    return 2
+  fi
 }
 
 mcp_read_cache() {
@@ -992,14 +1092,6 @@ resolve_project_server_command() {
 resolve_project_policy_hook() {
   local root="$1"
   local primary candidate settings_root
-  if [[ "${self_test:-false}" != true ]]; then
-    mcp_resolve_binding "$root" "${standalone_binding:-}" \
-      "${task_locator:-}" || {
-        printf 'mcp_policy_hook_resolution_failed: project profile unavailable\n' >&2
-        printf '%s\n' false
-        return 0
-      }
-  fi
   settings_root="${mcp_settings_root:-}"
   if [[ -n "$settings_root" && "$mcp_settings_project_key" != "kent-engineering-kit" ]]; then
     candidate="$settings_root/.kent/adapters/mcp/policy"
@@ -1013,40 +1105,46 @@ resolve_project_policy_hook() {
         "$KENT_MCP_POLICY_HOOK" >&2
       return 2
     }
-    printf '%s\n' "$KENT_MCP_POLICY_HOOK"
+    case "$KENT_MCP_POLICY_HOOK" in
+      */*) printf '%s\n' "$KENT_MCP_POLICY_HOOK" ;;
+      *) printf './%s\n' "$KENT_MCP_POLICY_HOOK" ;;
+    esac
     return
   fi
 
-  if [[ "${self_test:-false}" != true ]]; then
-    mcp_resolve_binding "$root" "${standalone_binding:-}" \
-      "${task_locator:-}" || {
-        printf 'mcp_policy_hook_resolution_failed: project profile unavailable\n' >&2
-        printf '%s\n' false
-        return 0
-      }
-  fi
+  primary="$(primary_workspace_root "$root")" || return 2
+  python3 - "$settings_root" "$root" "$primary" <<'PY'
+from pathlib import Path
+import sys
 
-  primary="$(primary_workspace_root "$root")"
-  settings_root="${mcp_settings_root:-}"
-  if [[ -n "$settings_root" ]]; then
-    candidate="$settings_root/.kent/adapters/mcp/policy"
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-    if [[ -d "$settings_root/.kent/adapters/mcp" ]]; then
-      return 1
-    fi
-  fi
-  for candidate in \
-    "$root/.kent/adapters/mcp/policy" \
-    "$primary/.kent/adapters/mcp/policy"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-  return 1
+settings, root, primary = sys.argv[1:]
+
+def present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+try:
+    if settings:
+        directory = Path(settings) / ".kent/adapters/mcp"
+        candidate = directory / "policy"
+        if present(candidate):
+            print(candidate)
+            raise SystemExit(0)
+        if present(directory):
+            raise SystemExit(1)
+    for base in (root, primary):
+        candidate = Path(base) / ".kent/adapters/mcp/policy"
+        if present(candidate):
+            print(candidate)
+            raise SystemExit(0)
+except OSError:
+    print("mcp_policy_hook_resolution_failed: could not inspect policy", file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit(1)
+PY
 }
 
 project_server_stdio_args() {
