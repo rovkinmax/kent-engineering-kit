@@ -74,6 +74,13 @@ exit "${MCPORTER_EXIT_CODE:-0}"
 SH
 chmod +x "$fake_bin/mcporter"
 
+cat >"$fake_bin/serena" <<'SH'
+#!/usr/bin/env bash
+# The mcporter fixture records the validated launcher without running it.
+exit 97
+SH
+chmod +x "$fake_bin/serena"
+
 cat >"$memory_bin/kent-project-memory" <<'PY'
 #!/usr/bin/env python3
 """Faithful local fixture for the narrow r2-mcp-request-v1 wire protocol."""
@@ -727,7 +734,16 @@ test ! -e "$worktree/.todo"
   ps() { echo ps >>"$PROCESS_PROBE_LOG"; echo 1; }
   kill() { echo "kill $*" >>"$PROCESS_PROBE_LOG"; }
   export -f pgrep lsof ps kill
+  missing_launcher_calls="$tmp/missing-serena-calls"
+  SERENA_COMMAND="$tmp/missing-serena" MCPORTER_CALL_COUNT_FILE="$missing_launcher_calls" \
+    expect_exit 2 run_adapter "$args_log" "$call_adapter" serena.list_dir \
+      >"$tmp/missing-serena.out" 2>"$tmp/missing-serena.err"
+  grep -F 'mcp_authorization_changed:' "$tmp/missing-serena.err" >/dev/null
+  test ! -s "$tmp/missing-serena.out"
+  test ! -e "$missing_launcher_calls"
+  export SERENA_COMMAND=serena
   run_adapter "$args_log" "$call_adapter" serena.list_dir >/dev/null
+  grep -Fx -- "serena" "$args_log" >/dev/null
   run_adapter "$args_log" "$list_adapter" serena --schema >/dev/null
   test ! -e "$PROCESS_PROBE_LOG"
   test -f "$worktree/.serena/mcp-serena.lock"
