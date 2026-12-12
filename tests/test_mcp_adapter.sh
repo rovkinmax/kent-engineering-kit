@@ -395,10 +395,12 @@ else:
 PY
 chmod +x "$memory_bin/kent-project-memory"
 
-# Build the approved sidecar under this test's disposable HOME, then exercise
-# its copied MCP wrappers while retaining the narrow protocol fixture.
+# Install the sidecar under this test's disposable home. Verify the installed
+# facade and common source before substituting the narrow wire fixture.
 HOME="$home" python3 "$repo_root/scripts/install-ordinary-r2" --apply >/dev/null
 ordinary_bin="$home/.kent/ordinary-r2/bin"
+cmp "$repo_root/adapters/ordinary-r2/kent-project-memory" "$ordinary_bin/kent-project-memory"
+cmp "$repo_root/adapters/ordinary-r2/mcp-common.sh" "$ordinary_bin/mcp-common.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$ordinary_bin/kent-project-memory" <<'PY'
 from pathlib import Path
 import sys
