@@ -3739,6 +3739,58 @@ def _native_expected_paths(
     return root, database, session_root
 
 
+def _darwin_descriptor_evidence(
+    pid: int, executable: Path, root: Path, database: Path,
+    executable_stat: os.stat_result, database_stat: os.stat_result,
+) -> tuple[list[int], list[int]]:
+    code, output, _ = _run([
+        '/usr/sbin/lsof', '-n', '-P', '-l', '-a', '-p', str(pid), '-FpcfutDin',
+    ], cwd=root)
+    if code != 0 or len(output) > MAX_OUTPUT:
+        raise EffectBlocked('Darwin native process descriptors are unavailable')
+    try:
+        records: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        process_id = None
+        process_uid = None
+        for line in output.decode('utf-8', errors='strict').splitlines():
+            if not line:
+                continue
+            field, value = line[0], line[1:]
+            if field == 'p':
+                process_id = int(value)
+            elif field == 'u':
+                process_uid = int(value)
+            elif field == 'f':
+                if current:
+                    records.append(current)
+                current = {'fd': value}
+            elif field in {'t', 'D', 'i', 'n'}:
+                current[field] = value
+        if current:
+            records.append(current)
+        if process_id != pid or process_uid != os.geteuid():
+            raise ValueError
+        executable_rows = [
+            row for row in records
+            if row.get('fd') == 'txt' and row.get('n') == str(executable) and row.get('t') == 'REG'
+        ]
+        database_rows = [row for row in records if row.get('n') == str(database) and row.get('t') == 'REG']
+        if len(executable_rows) != 1 or not database_rows:
+            raise ValueError
+        executable_row = executable_rows[0]
+        exe_identity = (int(executable_row['D'], 0), int(executable_row['i']))
+        db_identities = {(int(row['D'], 0), int(row['i'])) for row in database_rows}
+        if (
+            exe_identity != (executable_stat.st_dev, executable_stat.st_ino)
+            or db_identities != {(database_stat.st_dev, database_stat.st_ino)}
+        ):
+            raise ValueError
+        return list(exe_identity), list(next(iter(db_identities)))
+    except (UnicodeDecodeError, ValueError, KeyError) as error:
+        raise EffectBlocked('Darwin native process executable/database descriptors differ') from error
+
+
 def _native_process_evidence(
     pid: int,
     kent: Path,
@@ -3774,69 +3826,16 @@ def _native_process_evidence(
             raise EffectBlocked('Darwin native process command is ambiguous') from error
         if argv[1:] != ['serve', '--persistence-root', str(root)]:
             raise EffectBlocked('Darwin native process serves a different root or command')
-        code, output, _ = _run([
-            '/usr/sbin/lsof', '-n', '-P', '-l', '-a', '-p', str(pid), '-FpcfutDin',
-        ], cwd=root)
-        if code != 0 or len(output) > MAX_OUTPUT:
-            raise EffectBlocked('Darwin native process descriptors are unavailable')
-        try:
-            records: list[dict[str, str]] = []
-            current: dict[str, str] = {}
-            process_id = None
-            process_uid = None
-            for line in output.decode('utf-8', errors='strict').splitlines():
-                if not line:
-                    continue
-                field, value = line[0], line[1:]
-                if field == 'p':
-                    process_id = int(value)
-                elif field == 'u':
-                    process_uid = int(value)
-                elif field == 'f':
-                    if current:
-                        records.append(current)
-                    current = {'fd': value}
-                elif field in {'t', 'D', 'i', 'n'}:
-                    current[field] = value
-            if current:
-                records.append(current)
-            if process_id != pid or process_uid != os.geteuid():
-                raise ValueError
-            executable_rows = [
-                row for row in records
-                if (
-                    row.get('fd') == 'txt'
-                    and row.get('n') == str(expected_executable)
-                    and row.get('t') == 'REG'
-                )
-            ]
-            database_rows = [
-                row for row in records
-                if row.get('n') == str(database) and row.get('t') == 'REG'
-            ]
-            if len(executable_rows) != 1 or not database_rows:
-                raise ValueError
-            executable_row = executable_rows[0]
-            exe_identity = (int(executable_row['D'], 0), int(executable_row['i']))
-            db_identities = {
-                (int(row['D'], 0), int(row['i']))
-                for row in database_rows
-            }
-            if (
-                exe_identity != (executable_stat.st_dev, executable_stat.st_ino)
-                or db_identities != {(database_stat.st_dev, database_stat.st_ino)}
-            ):
-                raise ValueError
-            db_identity = next(iter(db_identities))
-        except (UnicodeDecodeError, ValueError, KeyError) as error:
-            raise EffectBlocked('Darwin native process executable/database descriptors differ') from error
+        exe_identity, db_identity = _darwin_descriptor_evidence(
+            pid, expected_executable, root, database, executable_stat, database_stat,
+        )
         return {
             'pid': pid,
             'uid': os.geteuid(),
             'start': start,
             'argv': argv,
-            'executable': list(exe_identity),
-            'database': list(db_identity),
+            'executable': exe_identity,
+            'database': db_identity,
         }
     if system == 'linux':
         process = proc_root / str(pid)
@@ -3992,8 +3991,146 @@ def _native_comments_status(kent: Path, project_root: Path, environment: Mapping
         raise EffectBlocked('local native service status is invalid') from error
 
 
-def native_local_context(*, kent: str, project_root: str) -> dict[str, Any]:
+def _darwin_process_sysctl() -> Callable[[tuple[int, ...], bytearray | None], int]:
+    """Select the exact Darwin ABI qualified for the strict observer."""
+    if (sys.platform != 'darwin' or os.uname().machine != 'arm64'
+            or sys.byteorder != 'little' or struct.calcsize('P') != 8
+            or os.getuid() == 0 or os.getuid() != os.geteuid()):
+        raise EffectBlocked('strict Darwin native process observation is unsupported')
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        length_pointer = ctypes.POINTER(ctypes.c_size_t)
+        lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                               length_pointer, ctypes.c_void_p, ctypes.c_size_t]
+        lib.sysctl.restype = ctypes.c_int
+        lib.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, length_pointer,
+                                     ctypes.c_void_p, ctypes.c_size_t]
+        lib.sysctlbyname.restype = ctypes.c_int
+        build = ctypes.create_string_buffer(32)
+        length = ctypes.c_size_t(len(build))
+        if (lib.sysctlbyname(b'kern.osversion', build, ctypes.byref(length), None, 0) != 0
+                or length.value != 7 or build.value != b'26A434'):
+            raise EffectBlocked('strict Darwin native process observation is unsupported')
+    except (AttributeError, ImportError, OSError):
+        raise EffectBlocked('strict Darwin native process observation is unavailable') from None
+
+    def read(selector: tuple[int, ...], output: bytearray | None) -> int:
+        mib = (ctypes.c_int * len(selector))(*selector)
+        length = ctypes.c_size_t(0 if output is None else len(output))
+        buffer = None if output is None else (ctypes.c_char * len(output)).from_buffer(output)
+        if lib.sysctl(mib, len(mib), buffer, ctypes.byref(length), None, 0) != 0:
+            raise EffectBlocked('Darwin native process data is unavailable')
+        return length.value
+
+    return read
+
+
+def _darwin_birth(read: Callable[..., int], pid: int) -> tuple[int, int]:
+    # kinfo_proc fields measured with the 27.0 SDK for build 26A434.
+    info = bytearray(648)
+    if not 1 < pid <= 0x7fffffff or read((1, 14, 1, pid), info) != len(info):
+        raise EffectBlocked('Darwin native PID identity is unavailable')
+    seconds, microseconds = struct.unpack_from('=qi', info)
+    if (struct.unpack_from('=i', info, 40)[0] != pid
+            or struct.unpack_from('=I', info, 392)[0] != os.getuid()
+            or struct.unpack_from('=I', info, 420)[0] != os.geteuid()
+            or not 0 < seconds < 253402300799 or not 0 <= microseconds < 1000000):
+        raise EffectBlocked('Darwin native PID identity differs')
+    return seconds, microseconds
+
+
+def _darwin_parse_argv(raw: bytearray, size: int, executable: Path, root: Path) -> list[str]:
+    failure = 'Darwin native process command is invalid'
+
+    def path_field(offset: int) -> tuple[str, int]:
+        end = raw.find(0, offset, min(size, offset + 1024))
+        if end <= offset or raw[offset] != ord('/'):
+            raise ValueError
+        # Compare the pinned identity before projecting the original spelling.
+        spelling = raw[offset:end].decode('utf-8', errors='strict')
+        if any(not value.isprintable() for value in spelling) or Path(spelling).resolve(strict=True) != executable:
+            raise ValueError
+        return spelling, end
+
+    try:
+        if not 4 < size <= len(raw) or struct.unpack_from('=i', raw)[0] != 4:
+            raise EffectBlocked(failure)
+        _, path_end = path_field(4)
+        # The executable pathname starts after argc; the kernel aligns that
+        # pathname field to a target word before copying the first argv byte.
+        first_arg = 4 + ((path_end + 1 - 4 + 7) & ~7)
+        if first_arg >= size or any(raw[index] for index in range(path_end + 1, first_arg)):
+            raise EffectBlocked(failure)
+        argv0, end = path_field(first_arg)
+        position = end + 1
+        for expected in (b'serve\0', b'--persistence-root\0', str(root).encode('utf-8') + b'\0'):
+            if position + len(expected) > size or not raw.startswith(expected, position):
+                raise EffectBlocked(failure)
+            position += len(expected)
+        return [argv0, 'serve', '--persistence-root', str(root)]
+    except EffectBlocked:
+        raise
+    except (OSError, RuntimeError, UnicodeError, ValueError):
+        pass
+    raise EffectBlocked(failure)
+
+
+def _darwin_exact_argv(read: Callable[..., int], pid: int, executable: Path, root: Path) -> list[str]:
+    limit = bytearray(4)
+    if read((1, 8), limit) != len(limit):  # CTL_KERN, KERN_ARGMAX
+        raise EffectBlocked('Darwin native process record limit is unavailable')
+    maximum = struct.unpack_from('=i', limit)[0]
+    if not 256 <= maximum <= 1024 * 1024:
+        raise EffectBlocked('Darwin native process record limit is invalid')
+    # KERN_PROCARGS2 is unstable and can copy a trailing environment. This
+    # buffer stays mutable and is never projected as an entire bytes value.
+    selector = (1, 49, pid)
+    first = read(selector, None)
+    capacity = maximum + 4
+    if not 32 <= first < capacity:
+        raise EffectBlocked('Darwin native process record size is invalid')
+    raw = bytearray(capacity)
+    try:
+        size = read(selector, raw)
+        if not 0 < size < capacity or ((size + 3) & ~3) != first or read(selector, None) != first:
+            raise EffectBlocked('Darwin native process record changed')
+        return _darwin_parse_argv(raw, size, executable, root)
+    finally:
+        raw[:] = bytes(capacity)
+
+
+def _darwin_qualified_process(
+    read: Callable[..., int], pid: int, port: int, executable: Path, root: Path, database: Path,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[int, int]]:
+    def descriptors() -> tuple[list[int], list[int]]:
+        return _darwin_descriptor_evidence(
+            pid, executable, root, database,
+            _native_path_stat(executable, 'native Kent executable'),
+            _native_path_stat(database, 'native persistence database'),
+        )
+
+    birth = _darwin_birth(read, pid)
+    files = descriptors()
+    listener = _native_listener_evidence(pid, port, root)
+    if _darwin_birth(read, pid) != birth:
+        raise EffectBlocked('Darwin native process changed before reading its command')
+    argv = _darwin_exact_argv(read, pid, executable, root)
+    if (_darwin_birth(read, pid) != birth or descriptors() != files
+            or _native_listener_evidence(pid, port, root) != listener or _darwin_birth(read, pid) != birth):
+        raise EffectBlocked('Darwin native process changed while reading its command')
+    return {
+        'pid': pid, 'uid': os.geteuid(), 'start': ' '.join(time.ctime(birth[0]).split()),
+        'argv': argv, 'executable': files[0], 'database': files[1],
+    }, listener, birth
+
+
+def native_local_context(*, kent: str, project_root: str, strict_darwin: bool = False) -> dict[str, Any]:
     """Discover a fixed local-only native CLI context; never read credentials."""
+    if type(strict_darwin) is not bool:
+        raise EffectBlocked('invalid native process observation mode')
+    strict_reader = _darwin_process_sysctl() if strict_darwin else None
     executable = _kent_path(kent)
     workspace = _absolute_path(project_root, 'project_root')
     _native_path_stat(workspace, 'native execution root', directory=True)
@@ -4025,16 +4162,25 @@ def native_local_context(*, kent: str, project_root: str) -> dict[str, Any]:
         or command[1:] != ['serve', '--persistence-root', str(root)]
     ):
         raise EffectBlocked('native service identity does not bind the local root')
-    process = _native_process_evidence(pid, executable, root, database)
-    listener = _native_listener_evidence(pid, port, root)
+    def process_and_listener() -> tuple[dict[str, Any], dict[str, Any], tuple[int, int] | None]:
+        if strict_reader is not None:
+            try:
+                return _darwin_qualified_process(strict_reader, pid, port, executable, root, database)
+            except (OSError, subprocess.SubprocessError):
+                raise EffectBlocked('strict Darwin native process observation is unavailable') from None
+        return (
+            _native_process_evidence(pid, executable, root, database),
+            _native_listener_evidence(pid, port, root), None,
+        )
+
+    process, listener, birth = process_and_listener()
     # Close discovery races before giving another caller a usable connection.
     repeated = _native_comments_status(executable, workspace, environment)
-    after_process = _native_process_evidence(pid, executable, root, database)
-    after_listener = _native_listener_evidence(pid, port, root)
+    after_process, after_listener, after_birth = process_and_listener()
     after = _native_path_stat(database, 'native persistence database')
     if (
         any(repeated.get(key) != status.get(key) for key in ('endpoint', 'health_pid', 'health_status', 'command'))
-        or process != after_process or listener != after_listener
+        or process != after_process or listener != after_listener or birth != after_birth
         or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
         or digest != sha256_bytes(executable.read_bytes())
     ):
@@ -4049,7 +4195,7 @@ def native_local_context(*, kent: str, project_root: str) -> dict[str, Any]:
     }
 
 
-def validate_native_local_context(context: Any) -> dict[str, Any]:
+def validate_native_local_context(context: Any, *, strict_darwin: bool = False) -> dict[str, Any]:
     fields = {
         'schema', 'kent', 'kent_sha256', 'project_root', 'persistence_root',
         'host', 'port', 'process', 'listener', 'database', 'environment',
@@ -4057,7 +4203,8 @@ def validate_native_local_context(context: Any) -> dict[str, Any]:
     value = _closed(context, fields, 'local native context')
     if set(value) != fields or len(canonical_bytes(value)) > 16 * 1024:
         raise EffectBlocked('local native context is incomplete or oversized')
-    fresh = native_local_context(kent=value['kent'], project_root=value['project_root'])
+    options = {} if strict_darwin is False else {'strict_darwin': strict_darwin}
+    fresh = native_local_context(kent=value['kent'], project_root=value['project_root'], **options)
     if canonical_bytes(fresh) != canonical_bytes(value):
         raise EffectBlocked('local native context no longer matches the local service')
     return fresh
