@@ -1,7 +1,9 @@
 """Tests for the opt-in Darwin native observer and its privacy boundary."""
 
+import ctypes
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import struct
 import sys
@@ -18,7 +20,10 @@ class DarwinNativeContextTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.kent = self.root / "kent-with-padding"
         self.kent.touch()
-        self.database = self.root / "main.sqlite3"
+        self.kent.chmod(0o700)
+        self.persistence = self.root / ".kent"
+        (self.persistence / "db").mkdir(parents=True)
+        self.database = self.persistence / "db/main.sqlite3"
         self.database.touch()
         self.pid = 143
         self.port = 24680
@@ -169,6 +174,119 @@ class DarwinNativeContextTests(unittest.TestCase):
                 return count
             with self.subTest(offset=offset, count=count), self.assertRaises(op.EffectBlocked):
                 op._darwin_birth(corrupt, self.pid)
+
+    def test_unsupported_build_and_architecture_never_invoke_process_sysctl(self):
+        for architecture in ("arm64", "x86_64"):
+            library = SimpleNamespace(sysctl=Mock(), sysctlbyname=Mock(return_value=0))
+
+            def read_build(selector, buffer, count, *_):
+                self.assertEqual(selector, b"kern.osversion")
+                buffer.value = b"26A435"
+                count._obj.value = 7
+                return 0
+
+            library.sysctlbyname.side_effect = read_build
+            with (
+                self.subTest(architecture=architecture),
+                patch.object(sys, "platform", "darwin"),
+                patch.object(os, "getuid", return_value=501),
+                patch.object(os, "geteuid", return_value=501),
+                patch.object(os, "uname", return_value=SimpleNamespace(machine=architecture)),
+                patch.object(ctypes, "CDLL", return_value=library) as load,
+                patch.object(op, "_native_process_evidence") as default,
+                patch.object(op, "_run") as run,
+                self.assertRaisesRegex(op.EffectBlocked, "unsupported"),
+            ):
+                self.context(strict_darwin=True)
+            library.sysctl.assert_not_called()
+            run.assert_not_called()
+            default.assert_not_called()
+            self.assertEqual(load.call_count, int(architecture == "arm64"))
+            self.assertEqual(library.sysctlbyname.call_count, int(architecture == "arm64"))
+
+    def context(self, **options):
+        with patch.dict(os.environ, HOME=str(self.root)):
+            return op.native_local_context(kent=str(self.kent), project_root=str(self.root), **options)
+
+    def process_fixture(self):
+        status = {
+            "endpoint": f"http://127.0.0.1:{self.port}", "health_status": "ok", "health_pid": self.pid,
+            "command": [*self.command[:-1], str(self.persistence)],
+        }
+        database = self.database.stat()
+        executable = self.kent.stat()
+        process = {
+            "pid": self.pid, "uid": os.geteuid(), "start": "legacy start", "argv": status["command"],
+            "executable": [executable.st_dev, executable.st_ino], "database": [database.st_dev, database.st_ino],
+        }
+        return status, process
+
+    def test_strict_rejects_changes_between_the_two_observations(self):
+        status, process = self.process_fixture()
+        for drift in ("argv", "birth", "executable", "database", "listener", "status"):
+            after_status = {**status, "health_status": "unavailable"} if drift == "status" else status
+            after_process = {
+                **process,
+                **{
+                    "argv": {"argv": ["/other-spelling", *status["command"][1:]]},
+                    "executable": {"executable": [1, 2]},
+                    "database": {"database": [3, 4]},
+                }.get(drift, {}),
+            }
+            after_birth = (self.birth[0], self.birth[1] + 1) if drift == "birth" else self.birth
+            after_listener = {**self.listener, "fd": "drift"} if drift == "listener" else self.listener
+            with (
+                self.subTest(drift=drift),
+                patch.object(op, "_native_comments_status", side_effect=[status, after_status]),
+                patch.object(op, "_darwin_process_sysctl", return_value=Mock()),
+                patch.object(op, "_darwin_qualified_process", side_effect=[
+                    (process, self.listener, self.birth), (after_process, after_listener, after_birth),
+                ]) as strict,
+                patch.object(op, "_native_process_evidence") as default,
+                self.assertRaisesRegex(op.EffectBlocked, "changed during discovery"),
+            ):
+                self.context(strict_darwin=True)
+            self.assertEqual(strict.call_count, 2)
+            default.assert_not_called()
+
+    def test_strict_revalidation_rejects_changed_context_without_fallback(self):
+        status, process = self.process_fixture()
+        with (
+            patch.dict(os.environ, HOME=str(self.root)),
+            patch.object(op, "_native_comments_status", return_value=status),
+            patch.object(op, "_darwin_process_sysctl", return_value=Mock()),
+            patch.object(op, "_darwin_qualified_process", return_value=(process, self.listener, self.birth)) as strict,
+            patch.object(op, "_native_process_evidence") as default,
+        ):
+            context = self.context(strict_darwin=True)
+            self.assertEqual(op.validate_native_local_context(context, strict_darwin=True), context)
+            strict.return_value = ({**process, "argv": ["/different", *status["command"][1:]]},
+                                   self.listener, self.birth)
+            with self.assertRaisesRegex(op.EffectBlocked, "no longer matches"):
+                op.validate_native_local_context(context, strict_darwin=True)
+            strict.side_effect = op.EffectBlocked("strict process read was refused")
+            with self.assertRaisesRegex(op.EffectBlocked, "strict process read was refused"):
+                op.validate_native_local_context(context, strict_darwin=True)
+        default.assert_not_called()
+
+    def test_default_discovery_and_revalidation_keep_existing_observer(self):
+        status, process = self.process_fixture()
+        for platform in ("darwin", "linux"):
+            with (
+                self.subTest(platform=platform),
+                patch.object(sys, "platform", platform),
+                patch.dict(os.environ, HOME=str(self.root)),
+                patch.object(op, "_native_comments_status", return_value=status),
+                patch.object(op, "_native_process_evidence", return_value=process) as default,
+                patch.object(op, "_native_listener_evidence", return_value=self.listener),
+                patch.object(op, "_darwin_process_sysctl") as strict,
+            ):
+                context = self.context()
+                self.assertEqual(context["schema"], "kit-native-local-context-v1")
+                self.assertEqual(context["process"], process)
+                self.assertEqual(op.validate_native_local_context(context), context)
+            self.assertEqual(default.call_count, 4)
+            strict.assert_not_called()
 
 
 def qualify_host(kent, workspace):
