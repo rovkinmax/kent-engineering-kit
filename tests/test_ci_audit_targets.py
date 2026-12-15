@@ -1094,55 +1094,27 @@ class AdmittedNativeArchiveVerticalTest(unittest.TestCase):
         self.assertIn("transition", prepared)
         asset = fixture.kit / "workflowkit/ci_contract_ruby.rb"
         asset_bytes = asset.read_bytes()
-        asset_mode = stat.S_IMODE(asset.stat().st_mode)
         ledger_path = fixture.project / ".kent/runtime/OSM-138/evidence-ledger.jsonl"
         ledger_before = ledger_path.read_bytes()
-        external_asset = fixture.base / "outside-ci-contract.rb"
-        external_asset.write_bytes(asset_bytes)
         prepare_context = select_node("ci_prepare")
-        for defect in ("missing", "symlink", "mode", "drift"):
-            with self.subTest(asset_defect=defect):
-                provider_contact.unlink(missing_ok=True)
-                if defect == "missing":
-                    asset.unlink()
-                elif defect == "symlink":
-                    asset.unlink()
-                    asset.symlink_to(external_asset)
-                elif defect == "mode":
-                    asset.chmod(0o664)
-                else:
-                    asset.write_bytes(asset_bytes + b"\n")
-                try:
-                    blocked_prepare = subprocess.run(
-                        [str(fixture.project / profile.command("prepare_ci"))],
-                        cwd=fixture.project,
-                        input=json.dumps({
-                            **payload,
-                            "_kent": prepare_context,
-                        }),
-                        text=True,
-                        capture_output=True,
-                        timeout=180,
-                        env=env,
-                    )
-                    self.assertNotEqual(
-                        blocked_prepare.returncode,
-                        0,
-                        blocked_prepare.stdout + blocked_prepare.stderr,
-                    )
-                    self.assertFalse(provider_contact.exists())
-                    self.assertEqual(ledger_path.read_bytes(), ledger_before)
-                finally:
-                    if asset.is_symlink() or not asset.exists():
-                        asset.unlink(missing_ok=True)
-                        asset.write_bytes(asset_bytes)
-                    elif defect == "drift":
-                        asset.write_bytes(asset_bytes)
-                    asset.chmod(asset_mode)
-                    provider_contact.unlink(missing_ok=True)
-                self.assertFalse(asset.is_symlink())
-                self.assertEqual(asset.read_bytes(), asset_bytes)
-                self.assertEqual(stat.S_IMODE(asset.stat().st_mode), asset_mode)
+        provider_contact.unlink(missing_ok=True)
+        try:
+            asset.write_bytes(asset_bytes + b"\n")
+            blocked_prepare = subprocess.run(
+                [str(fixture.project / profile.command("prepare_ci"))],
+                cwd=fixture.project,
+                input=json.dumps({**payload, "_kent": prepare_context}),
+                text=True,
+                capture_output=True,
+                timeout=180,
+                env=env,
+            )
+            self.assertNotEqual(blocked_prepare.returncode, 0, blocked_prepare.stdout + blocked_prepare.stderr)
+            self.assertFalse(provider_contact.exists())
+            self.assertEqual(ledger_path.read_bytes(), ledger_before)
+        finally:
+            asset.write_bytes(asset_bytes)
+            provider_contact.unlink(missing_ok=True)
         context = select_node("ci_watch")
         watched = run_helper(fixture.project / profile.command("wait_ci"), {**prepared, "_kent": context})
         self.assertIn("transition", watched)
@@ -2126,15 +2098,6 @@ class ArchiveReaderSnapshotTest(unittest.TestCase):
             snapshots[f"kit:{asset_path}"],
             (ROOT / asset_path).read_bytes(),
         )
-
-        asset = self.kit / asset_path
-        original = asset.read_bytes()
-        asset.write_bytes(original + b"\n")
-        with self.assertRaisesRegex(
-            ci_contract.CiContractError,
-            "archive_reader_source_mismatch",
-        ):
-            self._snapshot()
 
     def test_ruby_asset_archive_rejects_missing_symlink_bad_mode_and_drift(self) -> None:
         asset = self.kit / "workflowkit/ci_contract_ruby.rb"

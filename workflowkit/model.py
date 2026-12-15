@@ -86,6 +86,9 @@ class EdgeSpec:
     requires_approval: bool = False
 
     def validate(self) -> None:
+        self._validate_and_parse_prompt()
+
+    def _validate_and_parse_prompt(self) -> tuple[str, ...]:
         validate_model_key(self.key, "edge")
         validate_model_key(self.source, "edge source")
         validate_model_key(self.transition, "transition")
@@ -112,8 +115,7 @@ class EdgeSpec:
                 f"edge {self.key!r} has unsupported thinking selection "
                 f"{self.thinking_selection!r}"
             )
-        if self.prompt:
-            validate_template_placeholders(self.prompt, self.key)
+        expressions = tuple(_template_placeholders(self.prompt, self.key)) if self.prompt else ()
         parameter_keys: set[str] = set()
         purposes: set[str] = set()
         for parameter in self.parameters:
@@ -152,6 +154,7 @@ class EdgeSpec:
                 f"edge {self.key!r} declares target_thinking while thinking "
                 "selection is configured"
             )
+        return expressions
 
 
 @dataclass(frozen=True)
@@ -185,11 +188,13 @@ class WorkflowSpec:
         groups: dict[tuple[str, str], list[EdgeSpec]] = {}
         transition_sources: dict[str, str] = {}
         outgoing: dict[str, list[EdgeSpec]] = {}
+        prompt_expressions: dict[str, tuple[str, ...]] = {}
         for edge in self.edges:
-            edge.validate()
+            expressions = edge._validate_and_parse_prompt()
             if edge.key in edge_by_key:
                 raise SpecError(f"duplicate edge key {edge.key!r}")
             edge_by_key[edge.key] = edge
+            prompt_expressions[edge.key] = expressions
             if edge.source not in node_by_key:
                 raise SpecError(
                     f"edge {edge.key!r} references unknown source {edge.source!r}"
@@ -259,13 +264,14 @@ class WorkflowSpec:
                 raise SpecError(
                     f"fan-out transition group {group_key!r} uses multiple Joins"
                 )
-        self._validate_prompt_parameters(node_by_key, groups, outgoing)
+        self._validate_prompt_parameters(node_by_key, groups, outgoing, prompt_expressions)
 
     def _validate_prompt_parameters(
         self,
         nodes: dict[str, NodeSpec],
         groups: dict[tuple[str, str], list[EdgeSpec]],
         outgoing: dict[str, list[EdgeSpec]],
+        prompt_expressions: dict[str, tuple[str, ...]],
     ) -> None:
         join_fields: dict[str, dict[str, str]] = {
             node.key: {} for node in self.nodes if node.kind == "join"
@@ -297,7 +303,7 @@ class WorkflowSpec:
         reachable = _reachable_nodes(start, outgoing)
         without_transition: dict[str, set[str]] = {}
         for edge in self.edges:
-            for expression in _template_placeholders(edge.prompt or "", edge.key):
+            for expression in prompt_expressions[edge.key]:
                 namespace, *path = expression[1:].split(".")
                 if namespace != "Params":
                     continue
