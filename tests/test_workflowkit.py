@@ -19,7 +19,7 @@ from importlib.machinery import SourceFileLoader
 from unittest import mock
 from uuid import UUID
 
-from workflowkit import lite_install
+from workflowkit import lite_install, model
 from workflowkit.delivery import (
     build_canary_workflow,
     build_delivery_workflow,
@@ -2676,7 +2676,25 @@ system_prompt_file = "subagents/runtime-smoke-tester.md"
             transition_description="Start implementation.",
         )
 
-        edge.validate()
+        self.assertIsNone(edge.validate())
+
+    def test_workflow_parses_each_prompt_once_per_validation(self) -> None:
+        spec = WorkflowSpec(
+            "Fixture", "Fixture workflow.", "none",
+            (
+                NodeSpec("backlog", "start", "Backlog"),
+                NodeSpec("plan", "agent", "Plan", "default", "shell_command"),
+                NodeSpec("done", "terminal", "Done"),
+            ),
+            (
+                EdgeSpec("ingress", "backlog", "start", "plan",
+                         prompt="Read task {{.TaskShortId}}.", transition_description="Plan."),
+                EdgeSpec("finish", "plan", "finish", "done", transition_description="Finish."),
+            ),
+        )
+        with mock.patch.object(model, "_template_placeholders", wraps=model._template_placeholders) as parse:
+            spec.validate()
+            self.assertEqual(parse.call_args_list, [mock.call(spec.edges[0].prompt, "ingress")])
 
 
     def test_workflow_rejects_unknown_transition_prompt_parameters(self) -> None:

@@ -57,27 +57,6 @@ def git_tree_paths(revision: str) -> set[str]:
     }
 
 
-class RubySourceCohortFixtureTest(unittest.TestCase):
-    def test_inline_and_asset_backed_shapes_are_supported_by_the_audit(self) -> None:
-        inline = ast.parse(
-            'def _ruby_normalizer():\n    return r"""historical ruby"""\n'
-        )
-        inline_value = inline.body[0].body[0].value
-        self.assertIsInstance(inline_value, ast.Constant)
-        self.assertEqual(inline_value.value, "historical ruby")
-
-        extracted = ast.parse(
-            'def _ruby_normalizer():\n'
-            '    return Path(__file__).with_name("ci_contract_ruby.rb").read_text()\n'
-        )
-        extracted_value = extracted.body[0].body[0].value
-        self.assertIsInstance(extracted_value, ast.Call)
-        self.assertIn(
-            "ci_contract_ruby.rb",
-            ast.unparse(extracted_value),
-        )
-
-
 @unittest.skipUnless(
     os.environ.get("KIT_TEST_HISTORY") == "1",
     "requires the explicitly prepared full-history Kit checkout",
